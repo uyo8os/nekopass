@@ -11,7 +11,8 @@ $previousOS = $env:GOOS; $previousArch = $env:GOARCH; $previousCGO = $env:CGO_EN
 try {
     python scripts/check-public.py
     if ($LASTEXITCODE -ne 0) { throw 'Public source check failed' }
-    go test ./...
+    # Integration test packages share the PostgreSQL test database.
+    go test -p 1 ./...
     if ($LASTEXITCODE -ne 0) { throw 'Go tests failed' }
     Push-Location web
     try {

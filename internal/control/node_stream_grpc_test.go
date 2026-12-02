@@ -19,9 +19,18 @@ import (
 )
 
 func TestNodeLockGRPCManyNodesAndRecovery(t *testing.T) {
-	p := testDB(t)
+	config := testDB(t).Config()
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
+	// The pool and its lock carrier share this application name.
+	appName := "node-lock-test-" + Secret()[:16]
+	config.ConnConfig.RuntimeParams["application_name"] = appName
+	p, err := pgxpool.NewWithConfig(ctx, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+
 	listen := func() (pb.ControlClient, *Server) {
 		l, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -118,8 +127,14 @@ func TestNodeLockGRPCManyNodesAndRecovery(t *testing.T) {
 		t.Fatalf("expected one carrier backend, got %d", lockBackends)
 	}
 	var dbBackends int
-	if err := p.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND usename=current_user AND backend_type='client backend'`).Scan(&dbBackends); err != nil {
+	var carrierCounted bool
+	if err := p.QueryRow(ctx, `SELECT count(*),COALESCE(bool_or(pid=$2),false)
+ FROM pg_stat_activity WHERE datname=current_database() AND usename=current_user
+ AND backend_type='client backend' AND application_name=$1`, appName, pid).Scan(&dbBackends, &carrierCounted); err != nil {
 		t.Fatal(err)
+	}
+	if !carrierCounted {
+		t.Fatal("connection count did not include the lock carrier")
 	}
 	t.Logf("%d active node streams: %d PostgreSQL client backends (pool maximum %d + one carrier)", total, dbBackends, p.Config().MaxConns)
 	if dbBackends > int(p.Config().MaxConns)+1 {
