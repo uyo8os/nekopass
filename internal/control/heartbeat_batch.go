@@ -18,7 +18,7 @@ type grantCounters struct {
 }
 
 // applyUsageBatch locks every existing grant before validating cumulative
-// reports, then applies all changes and traffic events in set-based writes.
+// reports, then applies all changes in a set-based write.
 // Reports with duplicate keys are processed in order, just as in the old loop.
 func applyUsageBatch(ctx context.Context, tx pgx.Tx, nodeID int64, version int32, usage []*pb.Usage) error {
 	if len(usage) == 0 {
@@ -62,7 +62,6 @@ func applyUsageBatch(ctx context.Context, tx pgx.Tx, nodeID int64, version int32
 	if err != nil {
 		return err
 	}
-	eventUsers, eventBytes := make([]int64, 0), make([]int64, 0)
 	for _, u := range usage {
 		charged := u.Traffic
 		if version >= 25 {
@@ -77,10 +76,6 @@ func applyUsageBatch(ctx context.Context, tx pgx.Tx, nodeID int64, version int32
 		}
 		if u.UnlimitedSpent < g.unlimitedSpent || (u.UnlimitedSpent > g.unlimitedSpent && !g.unlimitedOpen) || u.Spent < g.spent || u.Released < g.released || u.Traffic < g.traffic || charged < g.charged || u.Spent > g.issued || u.Released > g.issued-u.Spent {
 			return errors.New("usage counters regressed or exceeded grant; retain the original agent state")
-		}
-		if u.Traffic > g.traffic {
-			eventUsers = append(eventUsers, u.UserId)
-			eventBytes = append(eventBytes, u.Traffic-g.traffic)
 		}
 		if u.Spent != g.spent || u.Released != g.released || u.Traffic != g.traffic || u.UnlimitedSpent != g.unlimitedSpent || charged != g.charged || (g.unlimitedOpen && !u.QuotaUnlimited) {
 			g.changed = true
@@ -117,12 +112,6 @@ func applyUsageBatch(ctx context.Context, tx pgx.Tx, nodeID int64, version int32
 		_, err = tx.Exec(ctx, `UPDATE grants g SET spent=x.spent,released=x.released,traffic=x.traffic,unlimited_spent=x.unlimited_spent,unlimited_open=x.unlimited_open,charged_bytes=x.charged_bytes
  FROM unnest($2::bigint[],$3::bigint[],$4::bigint[],$5::bigint[],$6::bigint[],$7::bigint[],$8::boolean[],$9::bigint[]) AS x(user_id,quota_epoch,spent,released,traffic,unlimited_spent,unlimited_open,charged_bytes)
  WHERE g.node_id=$1 AND g.user_id=x.user_id AND g.quota_epoch=x.quota_epoch`, nodeID, users, epochs, spents, released, traffic, unlimited, open, charged)
-		if err != nil {
-			return err
-		}
-	}
-	if len(eventUsers) > 0 {
-		_, err = tx.Exec(ctx, `INSERT INTO usage_events(node_id,user_id,traffic_bytes) SELECT $1,x.user_id,x.traffic FROM unnest($2::bigint[],$3::bigint[]) AS x(user_id,traffic)`, nodeID, eventUsers, eventBytes)
 		if err != nil {
 			return err
 		}
@@ -194,7 +183,11 @@ func applyRuleUsageBatch(ctx context.Context, tx pgx.Tx, nodeID int64, usage []*
 		}
 	}
 	if len(eventRules) > 0 {
-		_, err = tx.Exec(ctx, `INSERT INTO rule_events(node_id,rule_id,user_id,traffic_bytes) SELECT $1,x.rule_id,x.user_id,x.traffic FROM unnest($2::bigint[],$3::bigint[],$4::bigint[]) AS x(rule_id,user_id,traffic)`, nodeID, eventRules, eventOwners, eventBytes)
+		_, err = tx.Exec(ctx, `INSERT INTO rule_traffic_minute(bucket_at,node_id,rule_id,user_id,traffic_bytes)
+ SELECT date_trunc('minute',now(),'UTC'),$1::bigint,rule_id,user_id,sum(traffic)::bigint
+ FROM unnest($2::bigint[],$3::bigint[],$4::bigint[]) AS x(rule_id,user_id,traffic)
+ GROUP BY rule_id,user_id
+ ON CONFLICT(bucket_at,node_id,rule_id) DO UPDATE SET traffic_bytes=rule_traffic_minute.traffic_bytes+excluded.traffic_bytes`, nodeID, eventRules, eventOwners, eventBytes)
 		if err != nil {
 			return err
 		}

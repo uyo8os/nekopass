@@ -97,11 +97,11 @@ func TestHeartbeatBatchMaximumReports(t *testing.T) {
 	}
 	t.Logf("processed 10000 usage and 100000 rule reports in %s", time.Since(start))
 	var count, sum int64
-	if err = p.QueryRow(ctx, `SELECT count(*),sum(traffic_bytes) FROM rule_events WHERE node_id=$1`, node).Scan(&count, &sum); err != nil || count != 100000 || sum != 1000000 {
-		t.Fatalf("rule events count=%d sum=%d err=%v", count, sum, err)
+	if err = p.QueryRow(ctx, `SELECT count(*),sum(traffic_bytes) FROM rule_traffic_minute WHERE node_id=$1`, node).Scan(&count, &sum); err != nil || count != 100000 || sum != 1000000 {
+		t.Fatalf("rule buckets count=%d sum=%d err=%v", count, sum, err)
 	}
-	if err = p.QueryRow(ctx, `SELECT count(*),sum(traffic_bytes) FROM usage_events WHERE node_id=$1`, node).Scan(&count, &sum); err != nil || count != 10000 || sum != 100000 {
-		t.Fatalf("usage events count=%d sum=%d err=%v", count, sum, err)
+	if err = p.QueryRow(ctx, `SELECT count(*),sum(traffic) FROM grants WHERE node_id=$1 AND traffic>0`, node).Scan(&count, &sum); err != nil || count != 10000 || sum != 100000 {
+		t.Fatalf("updated grants count=%d sum=%d err=%v", count, sum, err)
 	}
 }
 
@@ -151,18 +151,18 @@ func TestHeartbeatBatchStatementCountDoesNotGrowWithReports(t *testing.T) {
 	if err = applyRuleUsageBatch(ctx, tx, node, rules); err != nil {
 		t.Fatal(err)
 	}
-	if tx.queries != 2 || tx.execs != 4 {
+	if tx.queries != 2 || tx.execs != 3 {
 		t.Fatalf("400 reports used %d queries and %d writes", tx.queries, tx.execs)
 	}
 	if err = tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
 	var sum int64
-	if err = p.QueryRow(ctx, `SELECT sum(traffic_bytes) FROM usage_events WHERE node_id=$1`, node).Scan(&sum); err != nil || sum != 4000 {
-		t.Fatalf("usage events sum=%d err=%v", sum, err)
+	if err = p.QueryRow(ctx, `SELECT sum(traffic) FROM grants WHERE node_id=$1`, node).Scan(&sum); err != nil || sum != 4000 {
+		t.Fatalf("grant traffic sum=%d err=%v", sum, err)
 	}
-	if err = p.QueryRow(ctx, `SELECT sum(traffic_bytes) FROM rule_events WHERE node_id=$1`, node).Scan(&sum); err != nil || sum != 4000 {
-		t.Fatalf("rule events sum=%d err=%v", sum, err)
+	if err = p.QueryRow(ctx, `SELECT sum(traffic_bytes) FROM rule_traffic_minute WHERE node_id=$1`, node).Scan(&sum); err != nil || sum != 4000 {
+		t.Fatalf("rule traffic sum=%d err=%v", sum, err)
 	}
 }
 
@@ -221,12 +221,9 @@ func TestHeartbeatBatchCumulativeReports(t *testing.T) {
 	if spent != 200 || traffic != 170 || charged != 150 || open {
 		t.Fatalf("grant=(%d,%d,%d,%v)", spent, traffic, charged, open)
 	}
-	var events, bytes int64
-	if err := p.QueryRow(ctx, `SELECT count(*),sum(traffic_bytes) FROM usage_events WHERE node_id=$1 AND user_id=$2`, node, u1).Scan(&events, &bytes); err != nil || events != 2 || bytes != 170 {
-		t.Fatalf("usage events=(%d,%d), err=%v", events, bytes, err)
-	}
-	if err := p.QueryRow(ctx, `SELECT count(*),sum(traffic_bytes) FROM rule_events WHERE node_id=$1 AND rule_id=1001`, node).Scan(&events, &bytes); err != nil || events != 2 || bytes != 25 {
-		t.Fatalf("rule events=(%d,%d), err=%v", events, bytes, err)
+	var buckets, bytes int64
+	if err := p.QueryRow(ctx, `SELECT count(*),sum(traffic_bytes) FROM rule_traffic_minute WHERE node_id=$1 AND rule_id=1001`, node).Scan(&buckets, &bytes); err != nil || buckets != 1 || bytes != 25 {
+		t.Fatalf("rule traffic buckets=(%d,%d), err=%v", buckets, bytes, err)
 	}
 	// A valid report followed by an invalid report must not partially commit.
 	tx, err := p.Begin(ctx)
