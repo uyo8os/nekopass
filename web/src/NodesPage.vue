@@ -103,7 +103,7 @@ async function saveNode() { await act(async()=>{
 async function saveGroup() { if (!groupForm.group_type) { ElMessage.warning('请选择节点组类型'); return } if (groupForm.group_type === 'ingress' && !groupForm.connection_address.trim()) { ElMessage.warning('请填写入口组连接地址'); return } await act(async () => { await api(`admin/node-groups${groupID.value ? '/' + groupID.value : ''}`, groupID.value ? 'PUT' : 'POST', groupForm); groupDialog.value = false; ElMessage.success('节点组已保存') }) }
 async function remove(kind: 'nodes' | 'node-groups', id: number) {
  try {
-  await ElMessageBox.confirm(kind==='nodes'?'删除节点？请先停用节点，并迁移或删除仍使用它的转发规则。':'删除节点组？正在被套餐使用的组无法删除。','确认删除',{confirmButtonText:'删除',cancelButtonText:'取消'})
+  await ElMessageBox.confirm(kind==='nodes'?'删除节点？请先停用节点。入口组还有其他入口时，使用该组的转发规则会保留。':'删除节点组？正在被套餐使用的组无法删除。','确认删除',{confirmButtonText:'删除',cancelButtonText:'取消'})
   busy.value=true
   try{await api(`admin/${kind}/${id}`,'DELETE',{})}
   catch(e){

@@ -85,6 +85,86 @@ func TestDeleteNodeReferencedAsExitExplainsRuleDependency(t *testing.T) {
 	securityStatus(t, f.request(f.admin, fmt.Sprintf("admin/nodes/%d?force=true", exit), "DELETE", nil), 409)
 }
 
+func TestDeleteNodeKeepsIngressGroupRule(t *testing.T) {
+	f := newSecurityFixture(t)
+	ctx := context.Background()
+	var removed, remaining int64
+	for _, id := range []*int64{&removed, &remaining} {
+		if err := f.p.QueryRow(ctx, "INSERT INTO nodes(name,token_hash) VALUES($1,$2) RETURNING id", Secret(), Hash(Secret())).Scan(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	group := testAuthorize(t, f.p, f.user, removed)
+	t.Cleanup(func() {
+		f.p.Exec(ctx, "DELETE FROM rules WHERE ingress_group_id=$1", group)
+		f.p.Exec(ctx, "DELETE FROM rule_usage WHERE node_id IN ($1,$2)", removed, remaining)
+		f.p.Exec(ctx, "DELETE FROM deleted_node_rule_usage WHERE node_id=$1", removed)
+		f.p.Exec(ctx, "DELETE FROM deleted_nodes WHERE id=$1", removed)
+		f.p.Exec(ctx, "DELETE FROM nodes WHERE id IN ($1,$2)", removed, remaining)
+	})
+	if _, err := f.p.Exec(ctx, "INSERT INTO node_group_members(group_id,node_id) VALUES($1,$2)", group, remaining); err != nil {
+		t.Fatal(err)
+	}
+	const port, traffic = 24000, 123
+	w := f.request(f.user, "rules", "POST", RuleInput{IngressGroupID: group, ListenPort: port, Targets: []string{"1.1.1.1:443"}, Enabled: true})
+	if w.Code != 200 {
+		t.Fatalf("cannot create ingress group rule: %d %s", w.Code, w.Body.String())
+	}
+	var rule struct{ ID int64 }
+	if err := json.Unmarshal(w.Body.Bytes(), &rule); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.p.Exec(ctx, "UPDATE rule_usage SET traffic=$3 WHERE node_id=$1 AND rule_id=$2", removed, rule.ID, traffic); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.p.Exec(ctx, "UPDATE nodes SET enabled=false WHERE id=$1", removed); err != nil {
+		t.Fatal(err)
+	}
+	path := fmt.Sprintf("admin/nodes/%d", removed)
+	w = f.request(f.admin, path, "DELETE", nil)
+	securityStatus(t, w, 409)
+	var conflict struct{ Code string }
+	if err := json.Unmarshal(w.Body.Bytes(), &conflict); err != nil || conflict.Code != "node_delete_confirmation_required" {
+		t.Fatalf("expected confirmation for historical usage: %s", w.Body.String())
+	}
+
+	if _, err := f.p.Exec(ctx, "UPDATE nodes SET ingress_enabled=false WHERE id=$1", remaining); err != nil {
+		t.Fatal(err)
+	}
+	w = f.request(f.admin, path+"?force=true", "DELETE", nil)
+	securityStatus(t, w, 409)
+	if !strings.Contains(w.Body.String(), "其他入口节点") {
+		t.Fatalf("missing explanation when the group has no other ingress: %s", w.Body.String())
+	}
+
+	if _, err := f.p.Exec(ctx, "UPDATE nodes SET ingress_enabled=true WHERE id=$1", remaining); err != nil {
+		t.Fatal(err)
+	}
+	securityStatus(t, f.request(f.admin, path+"?force=true", "DELETE", nil), 200)
+	securityStatus(t, f.request(f.admin, path+"?force=true", "DELETE", nil), 404)
+
+	var anchor, ingressGroup, archivedTraffic int64
+	var listenPort int
+	var enabled bool
+	var members, reservations []int64
+	if err := f.p.QueryRow(ctx, `SELECT r.node_id,r.ingress_group_id,r.listen_port,r.enabled,
+ ARRAY(SELECT node_id FROM node_group_members WHERE group_id=r.ingress_group_id),
+ ARRAY(SELECT node_id FROM rule_ports WHERE rule_id=r.id),
+ (SELECT traffic FROM deleted_node_rule_usage WHERE node_id=$2 AND rule_id=r.id)
+ FROM rules r WHERE r.id=$1`, rule.ID, removed).Scan(&anchor, &ingressGroup, &listenPort, &enabled, &members, &reservations, &archivedTraffic); err != nil {
+		t.Fatal(err)
+	}
+	if anchor != remaining || ingressGroup != group || listenPort != port || !enabled {
+		t.Fatalf("unexpected rule after deletion: node %d, group %d, port %d, enabled %t", anchor, ingressGroup, listenPort, enabled)
+	}
+	if len(members) != 1 || members[0] != remaining || len(reservations) != 1 || reservations[0] != remaining {
+		t.Fatalf("unexpected group members %v or port reservations %v", members, reservations)
+	}
+	if archivedTraffic != traffic {
+		t.Fatalf("archived traffic = %d, want %d", archivedTraffic, traffic)
+	}
+}
+
 func TestForceDeleteNodeArchivesUsageWithoutRefundingQuota(t *testing.T) {
 	f := newSecurityFixture(t)
 	ctx := context.Background()

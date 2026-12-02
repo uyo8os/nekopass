@@ -403,7 +403,7 @@ func (s *Server) saveNodePart(w http.ResponseWriter, r *http.Request, part strin
 			}
 		}
 	}
-	if e = reanchorIngressRules(ctx, tx); e != nil {
+	if e = reanchorIngressRules(ctx, tx, 0); e != nil {
 		fail(w, 409, publicOperationError(e))
 		return
 	}
@@ -439,11 +439,13 @@ func (s *Server) deleteNode(w http.ResponseWriter, r *http.Request) {
 		s.dbError(w, e)
 		return
 	}
-	var enabled, online, synchronized, hasRules, hasLedger bool
+	var enabled, online, synchronized, directlyReferenced, missingIngressReplacement, hasLedger bool
 	e = tx.QueryRow(ctx, `SELECT enabled,COALESCE(last_seen>now()-interval '12 seconds',false),applied_revision>=config_revision,
- EXISTS(SELECT 1 FROM rules WHERE node_id=$1 OR egress_node_id=$1),
+ EXISTS(SELECT 1 FROM rules WHERE (node_id=$1 AND ingress_group_id IS NULL) OR egress_node_id=$1),
+ EXISTS(SELECT 1 FROM rules r WHERE r.node_id=$1 AND r.ingress_group_id IS NOT NULL
+  AND NOT EXISTS(SELECT 1 FROM rule_ingress_nodes ri WHERE ri.rule_id=r.id AND ri.node_id<>$1)),
  EXISTS(SELECT 1 FROM grants WHERE node_id=$1) OR EXISTS(SELECT 1 FROM rule_usage WHERE node_id=$1)
- FROM nodes WHERE id=$1 FOR UPDATE`, id).Scan(&enabled, &online, &synchronized, &hasRules, &hasLedger)
+ FROM nodes WHERE id=$1 FOR UPDATE`, id).Scan(&enabled, &online, &synchronized, &directlyReferenced, &missingIngressReplacement, &hasLedger)
 	if errors.Is(e, pgx.ErrNoRows) {
 		fail(w, 404, "节点不存在")
 		return
@@ -456,17 +458,12 @@ func (s *Server) deleteNode(w http.ResponseWriter, r *http.Request) {
 		fail(w, 409, "请先停用节点，再执行删除")
 		return
 	}
-	if hasRules {
-		var emptyGroupAnchor bool
-		if e = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM rules r WHERE r.node_id=$1 AND r.ingress_group_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM rule_ingress_nodes ri WHERE ri.rule_id=r.id))`, id).Scan(&emptyGroupAnchor); e != nil {
-			s.dbError(w, e)
-			return
-		}
-		if emptyGroupAnchor {
-			fail(w, 409, "此节点仍被空入口组的规则引用；请先向该入口组添加其他入口节点，或删除相关规则")
-			return
-		}
+	if directlyReferenced {
 		fail(w, 409, "此节点仍被转发规则用作入口或出口，请先迁移或删除相关规则")
+		return
+	}
+	if missingIngressReplacement {
+		fail(w, 409, "规则所用的入口组没有其他入口节点，请先向该组添加入口节点")
 		return
 	}
 	if online && !synchronized {
@@ -475,6 +472,15 @@ func (s *Server) deleteNode(w http.ResponseWriter, r *http.Request) {
 	}
 	if hasLedger && !force {
 		writeJSON(w, 409, map[string]any{"error": "此节点有历史用量或额度授权，请二次确认强制删除；已用流量和未归还额度会保留", "code": "node_delete_confirmation_required"})
+		return
+	}
+	// Refresh ports and usage from the remaining group members before archiving.
+	if _, e = tx.Exec(ctx, "DELETE FROM node_group_members WHERE node_id=$1", id); e != nil {
+		s.dbError(w, e)
+		return
+	}
+	if e = reanchorIngressRules(ctx, tx, id); e != nil {
+		s.dbError(w, e)
 		return
 	}
 	if hasLedger {
@@ -658,7 +664,7 @@ func (s *Server) saveNodeGroup(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if e = reanchorIngressRules(ctx, tx); e != nil {
+	if e = reanchorIngressRules(ctx, tx, 0); e != nil {
 		fail(w, 409, publicOperationError(e))
 		return
 	}

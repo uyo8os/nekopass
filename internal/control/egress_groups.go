@@ -69,8 +69,15 @@ func (s *Server) ruleIngressGroups(w http.ResponseWriter, r *http.Request) {
 
 // Keep the legacy node reference on a current member whenever one exists.
 // Empty groups retain their last reference until another member is added.
-func reanchorIngressRules(ctx context.Context, tx pgx.Tx) error {
-	_, err := tx.Exec(ctx, `UPDATE rules r SET node_id=member.node_id FROM (SELECT ri.rule_id,min(ri.node_id) AS node_id FROM rule_ingress_nodes ri JOIN rules x ON x.id=ri.rule_id AND x.ingress_group_id IS NOT NULL GROUP BY ri.rule_id) member WHERE r.id=member.rule_id AND r.node_id<>member.node_id`)
+// When anchorNodeID is set, only adjust rules referencing that node.
+func reanchorIngressRules(ctx context.Context, tx pgx.Tx, anchorNodeID int64) error {
+	_, err := tx.Exec(ctx, `UPDATE rules r SET node_id=member.node_id
+ FROM (
+  SELECT ri.rule_id,min(ri.node_id) AS node_id FROM rule_ingress_nodes ri
+  JOIN rules x ON x.id=ri.rule_id
+  WHERE x.ingress_group_id IS NOT NULL AND ($1::bigint=0 OR x.node_id=$1)
+  GROUP BY ri.rule_id
+ ) member WHERE r.id=member.rule_id AND r.node_id<>member.node_id`, anchorNodeID)
 	return err
 }
 

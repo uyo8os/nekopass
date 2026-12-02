@@ -33,9 +33,11 @@ func TestEgressGroupAuthorizationDistributionAndBatch(t *testing.T) {
 		f.p.Exec(ctx, "DELETE FROM rule_usage WHERE node_id=$1", entry)
 		f.p.Exec(ctx, "DELETE FROM rules WHERE node_id=$1", entry)
 		f.p.Exec(ctx, "DELETE FROM grants WHERE node_id=ANY($1)", append(exits, entry))
+		f.p.Exec(ctx, "DELETE FROM deleted_node_grants WHERE node_id=$1", exits[0])
+		f.p.Exec(ctx, "DELETE FROM deleted_nodes WHERE id=$1", exits[0])
 		f.p.Exec(ctx, "DELETE FROM nodes WHERE id=ANY($1)", append(exits, entry))
 	})
-	group := nodeGroupInput{Name: Secret(), Enabled: true, NodeIDs: exits, Strategy: "round_robin", HealthIntervalSeconds: 3, HealthFailures: 2, HealthSuccesses: 2, Members: []nodeGroupMember{{exits[0], "active", 2}, {exits[1], "standby", 1}, {exits[2], "disabled", 1}}}
+	group := nodeGroupInput{Name: Secret(), GroupType: "egress", Enabled: true, NodeIDs: exits, Strategy: "round_robin", HealthIntervalSeconds: 3, HealthFailures: 2, HealthSuccesses: 2, Members: []nodeGroupMember{{exits[0], "active", 2}, {exits[1], "standby", 1}, {exits[2], "disabled", 1}}}
 	securityStatus(t, f.request(f.user, "admin/node-groups", "POST", group), 403)
 	w := f.request(f.admin, "admin/node-groups", "POST", group)
 	securityStatus(t, w, 200)
@@ -129,6 +131,17 @@ func TestEgressGroupAuthorizationDistributionAndBatch(t *testing.T) {
 	}
 	if len(exchange(exits[0], 24).EgressRules) != 0 {
 		t.Fatal("revoked exit grant still delivered")
+	}
+	if _, err := f.p.Exec(ctx, "UPDATE nodes SET enabled=false,last_seen=NULL WHERE id=$1", exits[0]); err != nil {
+		t.Fatal(err)
+	}
+	w = f.request(f.admin, fmt.Sprintf("admin/nodes/%d?force=true", exits[0]), "DELETE", nil)
+	if w.Code != 200 {
+		t.Fatalf("delete egress group member: %d %s", w.Code, w.Body.String())
+	}
+	c = exchange(entry, 24)
+	if len(c.Rules) != 1 || c.Rules[0].Id != rid || c.Rules[0].EgressGroupId != gid || !c.Rules[0].Enabled || len(c.Rules[0].EgressPeers) != 1 || c.Rules[0].EgressPeers[0].NodeId != exits[1] {
+		t.Fatal("group rule did not retain the remaining exit")
 	}
 	securityStatus(t, f.request(f.admin, fmt.Sprintf("admin/node-groups/%d", gid), "DELETE", nil), 409)
 	// Losing the explicit group grant cannot retain access through another group.
