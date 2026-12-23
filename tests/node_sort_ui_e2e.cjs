@@ -152,6 +152,50 @@ const server = http.createServer((req, res) => {
   await expectOrder([12, 11, 13]);
   assert.deepEqual(writes.at(-1), { api: 'admin/node-groups/order', ids: [12, 11, 13] });
   await page.reload(); await expectOrder([12, 11, 13]);
+
+  // Group order differs from numeric ID order. Shared members appear once
+  // in the full list and in each applicable filter.
+  nodes = [[11], [], [11, 12], [11], [12]].map((group_ids, i) => ({
+   ...node(i + 1, ['东京 01', '独立节点', '共享节点', '东京 02', '香港 01'][i], i % 2 === 0), group_ids,
+  }));
+  const filters = page.getByRole('group', { name: '按节点组筛选' });
+  const choose = name => filters.getByRole('button', { name, exact: true }).click();
+  const beforeGrouping = writes.length;
+  await page.goto(base + '/admin/nodes');
+  await expectOrder([3, 5, 1, 4, 2]);
+  assert.deepEqual(await filters.getByRole('button').allTextContents(), ['全部', '组乙', '组甲', '组丙', '未分组']);
+  assert.deepEqual(await page.locator('tr').filter({hasText:'共享节点'}).locator('.group-chip').allTextContents(), ['组乙', '组甲', '入口']);
+  await choose('组乙'); await expectOrder([3, 5]);
+  await choose('未分组'); await expectOrder([2]);
+  await choose('组丙'); await expectOrder([]);
+  await page.getByText('该组暂无符合条件的节点', {exact:true}).waitFor();
+  await choose('组甲'); await expectOrder([1, 3, 4]);
+  assert.equal(writes.length, beforeGrouping);
+  await dragAndWait(4, 1, false); await expectOrder([4, 1, 3]);
+  assert.deepEqual(writes.at(-1).ids, [4, 2, 1, 3, 5]);
+  await choose('全部'); await expectOrder([3, 5, 4, 1, 2]);
+  await drag(3, 4);
+  assert.equal(writes.length, beforeGrouping + 1, 'automatic order must prevent cross-group drops');
+  await Promise.all([
+   page.waitForResponse(response => response.request().method() === 'PUT' && new URL(response.url()).pathname.endsWith('/admin/nodes/order')),
+   page.locator('button.sort-handle[data-sort-id="3"]').press('ArrowDown'),
+  ]);
+  await expectOrder([5, 3, 4, 1, 2]);
+  assert.deepEqual(writes.at(-1).ids, [4, 2, 1, 5, 3]);
+  const byGroup = page.getByRole('switch', { name: '按节点组排序' });
+  await byGroup.press('Space'); await expectOrder([4, 2, 1, 5, 3]);
+  await byGroup.press('Space'); await expectOrder([5, 3, 4, 1, 2]);
+  await page.goto(base + '/admin/nodes?status=offline');
+  await expectOrder([4, 2]);
+  await choose('组甲'); await expectOrder([4]);
+  assert.ok(await handles().first().isDisabled());
+  await page.getByRole('button', { name: '显示全部节点' }).click();
+  await expectOrder([5, 3, 4, 1, 2]);
+  await choose('组丙'); await expectOrder([]);
+  groups = groups.filter(group => group.id !== 13);
+  await expectOrder([5, 3, 4, 1, 2]);
+  assert.equal(await filters.getByRole('button', {name:'全部'}).getAttribute('aria-pressed'), 'true');
+  assert.equal(writes.length, beforeGrouping + 2);
   assert.deepEqual(errors, []);
   console.log('PASS node and group mouse sorting, persistence, rollback, filtering and keyboard sorting');
  } finally {

@@ -22,10 +22,46 @@ watch(()=>props.nodes,items=>{if(!dragging.value&&!sorting.value)nodeOrder.value
 watch(()=>props.groups,items=>{if(!dragging.value&&!sorting.value)groupOrder.value=items.map(item=>item.id)},{immediate:true})
 function ordered<T extends {id:number}>(items:T[],ids:number[]):T[]{
  const byID=new Map(items.map(item=>[item.id,item]))
- return [...ids.map(id=>byID.get(id)).filter((item):item is T=>!!item),...items.filter(item=>!ids.includes(item.id))]
+ const result:T[]=[]
+ for(const id of ids){
+  const item=byID.get(id)
+  if(item){result.push(item);byID.delete(id)}
+ }
+ return [...result,...byID.values()]
 }
 const orderedNodes=computed(()=>ordered(props.nodes,nodeOrder.value)), orderedGroups=computed(()=>ordered(props.groups,groupOrder.value))
-const visibleNodes=computed(()=>nodeScope.value==='offline'?orderedNodes.value.filter(n=>n.enabled&&!n.online):orderedNodes.value)
+const selectedGroup=ref<number|null>(null), sortByGroup=ref(true)
+const groupIndex=computed(()=>new Map(orderedGroups.value.map((g,index)=>[g.id,{name:g.name,index}])))
+const hasUngrouped=computed(()=>props.nodes.some(n=>!n.group_ids.length))
+watch([groupIndex,hasUngrouped],([groups,ungrouped])=>{
+ const id=selectedGroup.value
+ if(id!==null && (id===0 ? !ungrouped : !groups.has(id)))selectedGroup.value=null
+})
+const groupingActive=computed(()=>sortByGroup.value && selectedGroup.value===null && groupIndex.value.size>0)
+// The first group in display order determines the row position, even when
+// the server lists memberships in a different order.
+const memberships=computed(()=>{
+ const groups=groupIndex.value
+ const rank=(id:number)=>groups.get(id)?.index ?? groups.size
+ return new Map(props.nodes.map(n=>[n.id,[...n.group_ids].sort((a,b)=>rank(a)-rank(b))]))
+})
+function primaryGroup(id:number){return memberships.value.get(id)?.[0] ?? 0}
+const visibleNodes=computed(()=>{
+ let nodes=orderedNodes.value
+ if(nodeScope.value==='offline')nodes=nodes.filter(n=>n.enabled&&!n.online)
+ const group=selectedGroup.value
+ if(group!==null)return nodes.filter(n=>group===0 ? !n.group_ids.length : n.group_ids.includes(group))
+ if(!groupingActive.value)return nodes
+ const groups=groupIndex.value
+ const rank=(n:Node)=>groups.get(primaryGroup(n.id))?.index ?? groups.size
+ return [...nodes].sort((a,b)=>rank(a)-rank(b))
+})
+function sortItems(kind:SortKind,id:number){
+ if(kind==='node-groups')return orderedGroups.value
+ if(!groupingActive.value)return visibleNodes.value
+ const group=primaryGroup(id)
+ return visibleNodes.value.filter(n=>primaryGroup(n.id)===group)
+}
 function startSort(event:DragEvent,kind:SortKind,id:number){
  if(sorting.value||(kind==='nodes'&&nodeScope.value)){event.preventDefault();return}
  dragging.value={kind,id};dropTarget.value=null
@@ -36,11 +72,16 @@ function dragOver(event:DragEvent,kind:SortKind){
  if(dragging.value?.kind!==kind)return
  const row=(event.target as HTMLElement).closest('tr.el-table__row')
  const handle=row?.querySelector<HTMLElement>('[data-sort-id]')
- if(!row||!handle)return
+ if(!row||!handle){dropTarget.value=null;return}
+ const targetID=Number(handle.dataset.sortId)
+ if(kind==='nodes'&&groupingActive.value&&primaryGroup(dragging.value.id)!==primaryGroup(targetID)){
+  dropTarget.value=null
+  return
+ }
  event.preventDefault()
  if(event.dataTransfer)event.dataTransfer.dropEffect='move'
  const rect=row.getBoundingClientRect()
- dropTarget.value={id:Number(handle.dataset.sortId),after:event.clientY>rect.top+rect.height/2}
+ dropTarget.value={id:targetID,after:event.clientY>rect.top+rect.height/2}
 }
 async function dropSort(event:DragEvent,kind:SortKind){
  if(dragging.value?.kind!==kind||!dropTarget.value)return
@@ -52,24 +93,28 @@ async function dropSort(event:DragEvent,kind:SortKind){
 async function moveSort(kind:SortKind,id:number,targetID:number,after:boolean){
  if(sorting.value||(kind==='nodes'&&nodeScope.value))return
  const order=kind==='nodes'?nodeOrder:groupOrder
- const current=kind==='nodes'?orderedNodes.value:orderedGroups.value
- const ids=current.map(item=>item.id), oldIndex=ids.indexOf(id)
- if(oldIndex<0||!ids.includes(targetID)||id===targetID)return
- ids.splice(oldIndex,1)
- const targetIndex=ids.indexOf(targetID)
- ids.splice(targetIndex+(after?1:0),0,id)
- if(ids.every((value,index)=>value===current[index]?.id))return
+ const current=sortItems(kind,id)
+ const moved=current.map(item=>item.id), oldIndex=moved.indexOf(id)
+ if(oldIndex<0||!moved.includes(targetID)||id===targetID)return
+ moved.splice(oldIndex,1)
+ const targetIndex=moved.indexOf(targetID)
+ moved.splice(targetIndex+(after?1:0),0,id)
+ if(moved.every((value,index)=>value===current[index]?.id))return
+ // The order endpoint requires every ID. Preserve the slots of other groups.
+ const affected=new Set(moved)
+ let next=0
+ const ids=kind==='nodes'?orderedNodes.value.map(n=>affected.has(n.id)?moved[next++]:n.id):moved
  order.value=ids;sorting.value=true;emit('invalidateRefresh')
  try{await api(`admin/${kind}/order`,'PUT',{ids});ElMessage.success('显示顺序已保存')}
  catch(e){order.value=(kind==='nodes'?props.nodes:props.groups).map(item=>item.id);ElMessage.error(`排序保存失败：${(e as Error).message}`)}
  finally{emit('invalidateRefresh');sorting.value=false;emit('refresh')}
 }
 function moveByKeyboard(kind:SortKind,id:number,direction:-1|1){
- const items=kind==='nodes'?orderedNodes.value:orderedGroups.value
+ const items=sortItems(kind,id)
  const index=items.findIndex(item=>item.id===id), target=items[index+direction]
  if(target)void moveSort(kind,id,target.id,direction>0)
 }
-function clearNodeScope(){nodeScope.value='';const url=new URL(location.href);url.searchParams.delete('status');history.replaceState(null,'',url.pathname+url.search)}
+function clearNodeScope(){nodeScope.value='';selectedGroup.value=null;const url=new URL(location.href);url.searchParams.delete('status');history.replaceState(null,'',url.pathname+url.search)}
 onMounted(()=>{if(props.view==='nodes'&&consumeCreateIntent())editNode()})
 const emit = defineEmits<{ refresh: []; invalidateRefresh: [] }>()
 const latestVersion=ref(''),checkingUpdate=ref(false),updatingNode=ref(0)
@@ -124,7 +169,20 @@ async function remove(kind: 'nodes' | 'node-groups', id: number) {
 }
 </script>
 <template>
- <section class="surface"><div class="section-header"><strong>{{view === 'groups' ? '节点组管理' : '节点管理'}}</strong><div class="admin-actions"><el-button :loading="checkingUpdate" @click="checkUpdates">检查更新{{latestVersion ? ` · ${latestVersion}` : ''}}</el-button><el-button @click="editGroup()"><Icon name="folder" />创建节点组</el-button><el-button type="primary" @click="editNode()"><Icon name="add" />添加节点</el-button></div></div><div class="section-body"><nav class="admin-resource-tabs"><a href="/admin/nodes" :class="{active:view==='nodes'}">节点列表</a><a href="/admin/node_groups" :class="{active:view==='groups'}">节点组</a></nav><div v-if="view==='nodes'"><p class="subtle management-intro">入口与出口关系、隧道端口、转发限制和探针配置均由主控下发。节点只需配置主控连接信息。</p><p v-if="nodeScope" class="field-tip">仅显示已启用的离线节点；筛选状态下不能调整排序 <el-button link type="primary" @click="clearNodeScope">显示全部节点</el-button></p><el-table :data="visibleNodes" row-key="id" empty-text="暂无节点" @dragover="dragOver($event,'nodes')" @drop="dropSort($event,'nodes')"><el-table-column prop="name" label="名称" min-width="150"><template #default="{row}"><span class="sortable-name" :class="{'sort-drop-before':dragging?.kind==='nodes' && dropTarget?.id===row.id && !dropTarget?.after,'sort-drop-after':dragging?.kind==='nodes' && dropTarget?.id===row.id && dropTarget?.after}"><button type="button" class="sort-handle" :data-sort-id="row.id" :disabled="!!nodeScope" :aria-disabled="sorting || !!nodeScope" :draggable="!sorting && !nodeScope" :aria-label="`调整节点 ${row.name} 的顺序，按上下方向键移动`" title="拖动或按上下方向键调整顺序" @dragstart="startSort($event,'nodes',row.id)" @dragend="endSort" @keydown.up.prevent="moveByKeyboard('nodes',row.id,-1)" @keydown.down.prevent="moveByKeyboard('nodes',row.id,1)"><span aria-hidden="true">⠿</span></button>{{row.name}}</span></template></el-table-column><el-table-column prop="public_address" label="公网地址" min-width="170"><template #default="{ row }">{{ row.public_address || '未配置' }}</template></el-table-column><el-table-column label="节点组" min-width="200"><template #default="{ row }"><span v-if="!row.group_ids.length" class="subtle">未分组</span><el-tag v-for="id in row.group_ids" :key="id" class="group-chip">{{ groups.find(g => g.id === id)?.name || id }}</el-tag></template></el-table-column><el-table-column label="用途" width="130"><template #default="{ row }"><el-tag v-if="row.ingress_enabled" class="group-chip">入口</el-tag><el-tag v-if="row.tunnel_exit_enabled" class="group-chip" type="success">出口</el-tag><span v-if="!row.ingress_enabled && !row.tunnel_exit_enabled" class="subtle">未启用</span></template></el-table-column><el-table-column label="状态" width="100"><template #default="{ row }">{{ !row.enabled ? '已停用' : row.online ? (row.machine_count>1?row.machine_count+' 台在线':'在线') : '离线' }}</template></el-table-column><el-table-column label="配置同步" min-width="180"><template #default="{ row }"><span :class="{ danger: row.sync_error }">{{ row.sync_error || (row.applied_revision >= row.config_revision && row.applied_revision ? '已同步' : '等待同步') }}</span></template></el-table-column><el-table-column label="节点版本" min-width="170"><template #default="{row}"><div>{{row.agent_version || '未知版本'}}</div><small v-if="row.update_status" :class="{danger:row.update_status.state==='failed'}">{{updateStates[row.update_status.state]}} {{row.update_status.error}}</small><small v-else-if="!row.update_supported" class="subtle">需安装更新服务</small></template></el-table-column><el-table-column label="TLS 证书" min-width="170"><template #default="{row}"><span v-if="row.tunnel_security==='tls'">{{row.tls_error || row.tls_status}}<small v-if="row.tls_not_after"> · {{new Date(row.tls_not_after).toLocaleDateString()}}</small></span><span v-else>—</span></template></el-table-column><el-table-column prop="active_connections" label="转发连接" width="100" /><el-table-column label="操作" width="410"><template #default="{ row }"><el-button link type="primary" @click="installation(row.id)">安装命令</el-button><el-button link type="primary" @click="editNode(row)">编辑</el-button><el-button link type="primary" tag="a" :href="`/admin/nodes/${row.id}/ddns`">DDNS</el-button><el-button link type="primary" tag="a" :href="`/admin/nodes/${row.id}/ip-recovery`">自动换 IP</el-button><el-button link type="primary" :loading="updatingNode===row.id" :disabled="!row.online || ['queued','running'].includes(row.update_status?.state || '')" @click="updateNode(row)">更新</el-button><el-button link type="danger" @click="remove('nodes', row.id)">删除</el-button></template></el-table-column></el-table></div><div v-else><el-table :data="orderedGroups" row-key="id" empty-text="暂无节点组" @dragover="dragOver($event,'node-groups')" @drop="dropSort($event,'node-groups')"><el-table-column prop="name" label="名称" min-width="170"><template #default="{row}"><span class="sortable-name" :class="{'sort-drop-before':dragging?.kind==='node-groups' && dropTarget?.id===row.id && !dropTarget?.after,'sort-drop-after':dragging?.kind==='node-groups' && dropTarget?.id===row.id && dropTarget?.after}"><button type="button" class="sort-handle" :data-sort-id="row.id" :aria-disabled="sorting" :draggable="!sorting" :aria-label="`调整节点组 ${row.name} 的顺序，按上下方向键移动`" title="拖动或按上下方向键调整顺序" @dragstart="startSort($event,'node-groups',row.id)" @dragend="endSort" @keydown.up.prevent="moveByKeyboard('node-groups',row.id,-1)" @keydown.down.prevent="moveByKeyboard('node-groups',row.id,1)"><span aria-hidden="true">⠿</span></button>{{row.name}}</span></template></el-table-column><el-table-column label="类型" width="130"><template #default="{row}">{{ row.group_type === 'ingress' ? '入口' : row.group_type === 'egress' ? '出口' : '入口与出口（旧）' }}</template></el-table-column><el-table-column prop="description" label="说明" min-width="200" /><el-table-column label="节点数" width="100"><template #default="{ row }">{{ row.node_ids.length }}</template></el-table-column><el-table-column label="负载策略" min-width="150"><template #default="{row}">{{row.group_type === 'ingress' ? '—' : (({least_connections:'加权最少连接',round_robin:'加权轮询',random:'加权随机'} as Record<string,string>)[row.strategy]||'加权最少连接')}}</template></el-table-column><el-table-column prop="plan_count" label="关联套餐" width="100" /><el-table-column prop="sort_order" label="显示顺序" width="100" /><el-table-column label="状态" width="100"><template #default="{ row }">{{ row.enabled ? '启用' : '停用' }}</template></el-table-column><el-table-column label="操作" width="130"><template #default="{ row }"><el-button link type="primary" @click="editGroup(row)">编辑</el-button><el-button link type="danger" :disabled="row.plan_count > 0" @click="remove('node-groups', row.id)">删除</el-button></template></el-table-column></el-table></div></div></section>
+ <section class="surface"><div class="section-header"><strong>{{view === 'groups' ? '节点组管理' : '节点管理'}}</strong><div class="admin-actions"><el-button :loading="checkingUpdate" @click="checkUpdates">检查更新{{latestVersion ? ` · ${latestVersion}` : ''}}</el-button><el-button @click="editGroup()"><Icon name="folder" />创建节点组</el-button><el-button type="primary" @click="editNode()"><Icon name="add" />添加节点</el-button></div></div><div class="section-body"><nav class="admin-resource-tabs"><a href="/admin/nodes" :class="{active:view==='nodes'}">节点列表</a><a href="/admin/node_groups" :class="{active:view==='groups'}">节点组</a></nav><div v-if="view==='nodes'"><p class="subtle management-intro">入口与出口关系、隧道端口、转发限制和探针配置均由主控下发。节点只需配置主控连接信息。</p><p v-if="nodeScope" class="field-tip">仅显示已启用的离线节点；筛选状态下不能调整排序 <el-button link type="primary" @click="clearNodeScope">显示全部节点</el-button></p>
+  <div v-if="orderedGroups.length" class="node-filter-bar">
+   <div class="node-group-filters" role="group" aria-label="按节点组筛选">
+    <button type="button" :aria-pressed="selectedGroup===null" @click="selectedGroup=null">全部</button>
+    <button v-for="group in orderedGroups" :key="group.id" type="button" :aria-pressed="selectedGroup===group.id" @click="selectedGroup=group.id">{{group.name}}</button>
+    <button v-if="hasUngrouped" type="button" :aria-pressed="selectedGroup===0" @click="selectedGroup=0">未分组</button>
+   </div>
+   <el-switch v-if="selectedGroup===null" v-model="sortByGroup" class="node-group-sort" active-text="按节点组排序" aria-label="按节点组排序" />
+  </div>
+  <el-table :data="visibleNodes" row-key="id" :empty-text="selectedGroup===null?'暂无节点':'该组暂无符合条件的节点'" @dragover="dragOver($event,'nodes')" @drop="dropSort($event,'nodes')">
+   <el-table-column prop="name" label="名称" min-width="150"><template #default="{row}"><span class="sortable-name" :class="{'sort-drop-before':dragging?.kind==='nodes' && dropTarget?.id===row.id && !dropTarget?.after,'sort-drop-after':dragging?.kind==='nodes' && dropTarget?.id===row.id && dropTarget?.after}"><button type="button" class="sort-handle" :data-sort-id="row.id" :disabled="!!nodeScope" :aria-disabled="sorting || !!nodeScope" :draggable="!sorting && !nodeScope" :aria-label="`调整节点 ${row.name} 的顺序，按上下方向键移动`" :title="groupingActive?'拖动或按上下方向键调整组内顺序':'拖动或按上下方向键调整顺序'" @dragstart="startSort($event,'nodes',row.id)" @dragend="endSort" @keydown.up.prevent="moveByKeyboard('nodes',row.id,-1)" @keydown.down.prevent="moveByKeyboard('nodes',row.id,1)"><span aria-hidden="true">⠿</span></button><span>{{row.name}}</span></span></template></el-table-column>
+   <el-table-column prop="public_address" label="公网地址" min-width="170"><template #default="{ row }">{{ row.public_address || '未配置' }}</template></el-table-column>
+   <el-table-column label="节点组" min-width="200"><template #default="{ row }"><span v-if="!row.group_ids.length" class="subtle">未分组</span><el-tag v-for="id in memberships.get(row.id)" :key="id" class="group-chip">{{ groupIndex.get(id)?.name || id }}</el-tag></template></el-table-column>
+   <el-table-column label="用途" width="130"><template #default="{ row }"><el-tag v-if="row.ingress_enabled" class="group-chip">入口</el-tag><el-tag v-if="row.tunnel_exit_enabled" class="group-chip" type="success">出口</el-tag><span v-if="!row.ingress_enabled && !row.tunnel_exit_enabled" class="subtle">未启用</span></template></el-table-column><el-table-column label="状态" width="100"><template #default="{ row }">{{ !row.enabled ? '已停用' : row.online ? (row.machine_count>1?row.machine_count+' 台在线':'在线') : '离线' }}</template></el-table-column><el-table-column label="配置同步" min-width="180"><template #default="{ row }"><span :class="{ danger: row.sync_error }">{{ row.sync_error || (row.applied_revision >= row.config_revision && row.applied_revision ? '已同步' : '等待同步') }}</span></template></el-table-column><el-table-column label="节点版本" min-width="170"><template #default="{row}"><div>{{row.agent_version || '未知版本'}}</div><small v-if="row.update_status" :class="{danger:row.update_status.state==='failed'}">{{updateStates[row.update_status.state]}} {{row.update_status.error}}</small><small v-else-if="!row.update_supported" class="subtle">需安装更新服务</small></template></el-table-column><el-table-column label="TLS 证书" min-width="170"><template #default="{row}"><span v-if="row.tunnel_security==='tls'">{{row.tls_error || row.tls_status}}<small v-if="row.tls_not_after"> · {{new Date(row.tls_not_after).toLocaleDateString()}}</small></span><span v-else>—</span></template></el-table-column><el-table-column prop="active_connections" label="转发连接" width="100" /><el-table-column label="操作" width="410"><template #default="{ row }"><el-button link type="primary" @click="installation(row.id)">安装命令</el-button><el-button link type="primary" @click="editNode(row)">编辑</el-button><el-button link type="primary" tag="a" :href="`/admin/nodes/${row.id}/ddns`">DDNS</el-button><el-button link type="primary" tag="a" :href="`/admin/nodes/${row.id}/ip-recovery`">自动换 IP</el-button><el-button link type="primary" :loading="updatingNode===row.id" :disabled="!row.online || ['queued','running'].includes(row.update_status?.state || '')" @click="updateNode(row)">更新</el-button><el-button link type="danger" @click="remove('nodes', row.id)">删除</el-button></template></el-table-column></el-table></div><div v-else><el-table :data="orderedGroups" row-key="id" empty-text="暂无节点组" @dragover="dragOver($event,'node-groups')" @drop="dropSort($event,'node-groups')"><el-table-column prop="name" label="名称" min-width="170"><template #default="{row}"><span class="sortable-name" :class="{'sort-drop-before':dragging?.kind==='node-groups' && dropTarget?.id===row.id && !dropTarget?.after,'sort-drop-after':dragging?.kind==='node-groups' && dropTarget?.id===row.id && dropTarget?.after}"><button type="button" class="sort-handle" :data-sort-id="row.id" :aria-disabled="sorting" :draggable="!sorting" :aria-label="`调整节点组 ${row.name} 的顺序，按上下方向键移动`" title="拖动或按上下方向键调整顺序" @dragstart="startSort($event,'node-groups',row.id)" @dragend="endSort" @keydown.up.prevent="moveByKeyboard('node-groups',row.id,-1)" @keydown.down.prevent="moveByKeyboard('node-groups',row.id,1)"><span aria-hidden="true">⠿</span></button>{{row.name}}</span></template></el-table-column><el-table-column label="类型" width="130"><template #default="{row}">{{ row.group_type === 'ingress' ? '入口' : row.group_type === 'egress' ? '出口' : '入口与出口（旧）' }}</template></el-table-column><el-table-column prop="description" label="说明" min-width="200" /><el-table-column label="节点数" width="100"><template #default="{ row }">{{ row.node_ids.length }}</template></el-table-column><el-table-column label="负载策略" min-width="150"><template #default="{row}">{{row.group_type === 'ingress' ? '—' : (({least_connections:'加权最少连接',round_robin:'加权轮询',random:'加权随机'} as Record<string,string>)[row.strategy]||'加权最少连接')}}</template></el-table-column><el-table-column prop="plan_count" label="关联套餐" width="100" /><el-table-column prop="sort_order" label="显示顺序" width="100" /><el-table-column label="状态" width="100"><template #default="{ row }">{{ row.enabled ? '启用' : '停用' }}</template></el-table-column><el-table-column label="操作" width="130"><template #default="{ row }"><el-button link type="primary" @click="editGroup(row)">编辑</el-button><el-button link type="danger" :disabled="row.plan_count > 0" @click="remove('node-groups', row.id)">删除</el-button></template></el-table-column></el-table></div></div></section>
  <el-dialog v-model="nodeDialog" :title="editID ? '编辑节点' : '添加节点'" width="700px" top="4vh" class="managed-form-dialog"><el-form label-position="top" @submit.prevent="saveNode"><div class="form-grid"><el-form-item label="节点名称"><el-input v-model="nodeForm.name" maxlength="80" /></el-form-item><el-form-item label="公网 IP / 域名"><el-input v-model="nodeForm.public_address" placeholder="用于转发入口地址" /></el-form-item></div><el-form-item label="节点密钥"><el-input v-model="nodeForm.token" placeholder="留空保存后自动生成"><template #append><el-button :disabled="!nodeForm.token" @click="copyToken(nodeForm.token)">复制</el-button></template></el-input><span class="field-tip">留空保存会生成新密钥；修改已安装节点的密钥后，还需更新节点端的 NEKOPASS_NODE_TOKEN 并重启服务。</span></el-form-item><el-form-item label="备注（仅管理员可见）"><el-input v-model="nodeForm.notes" type="textarea" :rows="2" /></el-form-item><el-form-item label="所属节点组"><el-select v-model="nodeForm.group_ids" multiple filterable><el-option v-for="g in groups" :key="g.id" :label="g.name" :value="g.id" /></el-select></el-form-item><div class="form-section-title">转发设置</div><div class="form-grid"><el-form-item label="监听地址"><el-input v-model="nodeForm.listen_host" placeholder="0.0.0.0 或 ::" /></el-form-item><el-form-item label="节点总连接数上限"><LimitInput v-model="nodeForm.max_connections" unit="条" :max="1000000" /></el-form-item><el-form-item label="可分配端口起始"><el-input-number v-model="nodeForm.port_min" :min="80" :max="65535" /></el-form-item><el-form-item label="可分配端口结束"><el-input-number v-model="nodeForm.port_max" :min="nodeForm.port_min" :max="65535" /></el-form-item><el-form-item label="目标建连超时 / 秒"><el-input-number v-model="nodeForm.dial_timeout_seconds" :min="1" :max="120" /></el-form-item><el-form-item label="UDP 会话空闲超时 / 秒"><el-input-number v-model="nodeForm.udp_idle_timeout_seconds" :min="10" :max="3600" /></el-form-item><el-form-item label="空闲连接超时 / 秒"><el-input-number v-model="nodeForm.idle_timeout_seconds" :min="10" :max="86400" /></el-form-item></div><NodeConnectionFields :form="nodeForm" :nodes="nodes" :nodeID="editID" @edit-transport="protocolDialog=true" @edit-security="securityDialog=true"><template #ingress-actions><el-form-item label="TLS 入站"><el-button :disabled="!editID" plain @click="tlsInboundDialog=true">编辑 TLS 入站</el-button></el-form-item></template></NodeConnectionFields><div class="form-section-title">探针设置</div><div class="form-grid"><el-form-item label="采样间隔 / 秒"><el-input-number v-model="nodeForm.probe_interval_seconds" :min="2" :max="60" /></el-form-item><el-form-item label="磁盘监测路径"><el-input v-model="nodeForm.disk_path" placeholder="/" /></el-form-item></div><el-form-item label="统计网卡"><el-input v-model="interfaces" type="textarea" :rows="2" placeholder="留空自动选择默认路由网卡；手动填写时一行一个，如 eth0" /></el-form-item><el-form-item label="启用节点"><el-switch v-model="nodeForm.enabled" /><span class="field-tip switch-hint">停用会关闭该节点上的转发，保留主控连接和探针上报。</span></el-form-item></el-form><template #footer><el-button @click="nodeDialog = false">关闭</el-button><el-button type="primary" :loading="busy" @click="saveNode">保存并下发</el-button></template></el-dialog>
  <NodeSecurityDialog v-model="securityDialog" :initial="nodeForm" @saved="securitySaved"/>
  <TLSInboundsDialog v-model="tlsInboundDialog" v-model:tls-only="nodeForm.tls_inbound_only" :nodeID="editID" @saved="emit('refresh')" />
@@ -146,5 +204,11 @@ async function remove(kind: 'nodes' | 'node-groups', id: number) {
 </template>
 
 <style scoped>
+.node-filter-bar{display:flex;align-items:flex-start;flex-wrap:wrap;gap:12px 20px;margin:0 0 16px}
+.node-group-filters{display:flex;flex:1 1 280px;flex-wrap:wrap;gap:8px;min-width:0}
+.node-group-filters button{max-width:100%;min-height:32px;padding:5px 14px;border:1px solid var(--el-border-color-light);border-radius:9px;background:var(--surface);color:var(--el-text-color-regular);line-height:20px;overflow-wrap:anywhere}
+.node-group-filters button:hover,.node-group-filters button[aria-pressed="true"]{color:var(--el-color-primary);border-color:var(--el-color-primary-light-5);background:var(--el-color-primary-light-9)}
+.node-group-filters button[aria-pressed="true"]{font-weight:600}
+.node-group-sort{flex:none}
 .sortable-name{display:flex;align-items:center;gap:6px;position:relative;min-height:32px}.sortable-name.sort-drop-before:before,.sortable-name.sort-drop-after:after{content:'';position:absolute;left:0;right:0;height:2px;background:var(--el-color-primary)}.sortable-name.sort-drop-before:before{top:-5px}.sortable-name.sort-drop-after:after{bottom:-5px}.sort-handle{display:inline-flex;align-items:center;justify-content:center;width:24px;height:28px;padding:0;border:0;border-radius:4px;background:transparent;color:var(--el-text-color-secondary);font-size:19px;line-height:1;cursor:grab;touch-action:none}.sort-handle:hover,.sort-handle:focus-visible{background:var(--el-fill-color-light);color:var(--el-color-primary)}.sort-handle:active{cursor:grabbing}.sort-handle:disabled,.sort-handle[aria-disabled="true"]{opacity:.4;cursor:not-allowed}.group-health-fields{display:flex;gap:14px;flex-wrap:wrap;margin-top:18px}.group-members-table{margin-top:6px}
 </style>
