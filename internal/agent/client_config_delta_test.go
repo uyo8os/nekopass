@@ -3,7 +3,6 @@ package agent
 import (
 	"context"
 	"net"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -91,15 +90,7 @@ func TestStreamConfigDeltaRealSessionRetriesAndAppliesPolicy(t *testing.T) {
 	}
 	defer busy.Close()
 	port := int32(busy.Addr().(*net.TCPAddr).Port)
-	state, err := OpenState(filepath.Join(t.TempDir(), "state.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer state.Close()
-	engine, err := NewEngine(state, 100)
-	if err != nil {
-		t.Fatal(err)
-	}
+	engine := NewEngine(100)
 	defer engine.Close()
 	lis := bufconn.Listen(1024 * 1024)
 	server := grpc.NewServer()
@@ -115,7 +106,7 @@ func TestStreamConfigDeltaRealSessionRetriesAndAppliesPolicy(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- runSession(ctx, engine, pb.NewControlClient(conn), "test-token", "local") }()
+	go func() { done <- runSession(ctx, engine, pb.NewControlClient(conn), "local") }()
 	receive := func() *pb.AgentMessage {
 		t.Helper()
 		select {
@@ -153,10 +144,9 @@ func TestStreamConfigDeltaRealSessionRetriesAndAppliesPolicy(t *testing.T) {
 		t.Fatalf("listener retry failed: %v", healthy)
 	}
 	respond(&pb.ControlMessage{ConfigToken: "one", ConfigUnchanged: true, Revision: 2, Users: []*pb.UserPolicy{{Id: 8, Enabled: false, Issued: 100}}})
-	receive()
-	saved, err := state.Config()
-	if err != nil || saved.Node.GetNodeId() != 5 || len(saved.Rules) != 1 || saved.Users[0].Enabled || saved.Revision != 2 || saved.ConfigUnchanged {
-		t.Fatalf("incorrect saved configuration: %v %v", saved, err)
+	reportAfter := receive()
+	if reportAfter.AppliedRevision != 2 || reportAfter.Error != "" || reportAfter.AppliedConfigToken != "one" {
+		t.Fatalf("incorrect applied configuration: %v", reportAfter)
 	}
 	cancel()
 	select {
@@ -194,16 +184,8 @@ func TestStreamConfigDeltaRejectsInvalidFramesAndReconnect(t *testing.T) {
 	}
 }
 
-func TestStreamConfigDeltaAppliesDynamicPolicyAndPersistsFullConfig(t *testing.T) {
-	state, err := OpenState(filepath.Join(t.TempDir(), "state.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer state.Close()
-	engine, err := NewEngine(state, 100)
-	if err != nil {
-		t.Fatal(err)
-	}
+func TestStreamConfigDeltaAppliesDynamicPolicyAndRestoresStaticFields(t *testing.T) {
+	engine := NewEngine(100)
 	defer engine.Close()
 	cache := &streamConfigCache{}
 	full := &pb.ControlMessage{ConfigToken: "v1", Node: &pb.NodeConfig{NodeId: 5}, Users: []*pb.UserPolicy{{Id: 8, Enabled: true, Issued: 100}}}
@@ -229,11 +211,7 @@ func TestStreamConfigDeltaAppliesDynamicPolicyAndPersistsFullConfig(t *testing.T
 	if engine.users[8].valid() {
 		t.Fatal("revoked policy remained active")
 	}
-	saved, err := state.Config()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if saved.Node.GetNodeId() != 5 || saved.Users[0].Enabled || saved.ConfigToken != "" || saved.ConfigUnchanged {
-		t.Fatalf("invalid persisted configuration: %v", saved)
+	if config.Node.GetNodeId() != 5 || config.Users[0].Enabled || config.ConfigToken != "" || config.ConfigUnchanged {
+		t.Fatalf("invalid materialized configuration: %v", config)
 	}
 }

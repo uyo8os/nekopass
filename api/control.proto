@@ -2,7 +2,24 @@ syntax = "proto3";
 package apacrerx.v1;
 option go_package = "github.com/nekopass/nekopass/internal/protocol";
 
-service Control { rpc Connect(stream AgentMessage) returns (stream ControlMessage); }
+service Control {
+  rpc Connect(stream AgentMessage) returns (stream ControlMessage);
+  rpc ReportTraffic(TrafficBatch) returns (TrafficReceipt);
+  rpc ClaimHandshake(HandshakeClaim) returns (HandshakeReceipt);
+}
+
+message TrafficBatch {
+  bytes report_id = 1;
+  repeated TrafficDelta deltas = 2;
+}
+message TrafficDelta {
+  int64 route_id = 1;
+  int64 occurred_unix = 2;
+  int64 bytes = 3;
+}
+message TrafficReceipt { bytes report_id = 1; }
+message HandshakeClaim { bytes digest = 1; int64 expires_unix = 2; }
+message HandshakeReceipt { bool claimed = 1; }
 
 message Usage {
   int64 user_id = 1;
@@ -37,6 +54,9 @@ message AgentMessage {
  // A stream-local configuration cache is supported; empty token requests a full configuration.
  bool supports_config_delta = 19;
  string applied_config_token = 20;
+ RuleDiagnosticResult rule_diagnostic = 21;
+ repeated DDNSStatus ddns_reports = 22;
+ DDNSPreviewResult ddns_preview = 23;
 }
 message DiagnosticTask {
  string task_id = 1;
@@ -110,12 +130,14 @@ message Rule {
   RandomConfig random = 37;
   TunnelCongestion congestion = 38;
   MuxConfig mux = 39;
+  int64 billing_route_id = 40;
 }
 message EgressPeer {
  int64 node_id = 1; string host = 2; int32 port = 3; string token = 4;
  string protocol = 5; TLSClientConfig tls = 6; int32 weight = 7; bool standby = 8; int64 traffic_rate = 9; RandomConfig random = 10;
  TunnelCongestion congestion = 11;
  MuxConfig mux = 12;
+ int64 billing_route_id = 13;
 }
 message OriginTLSConfig { bool enabled = 1; string server_name = 2; string root_ca = 3; repeated string alpn = 4; }
 message SharedTLSInbound {
@@ -161,6 +183,51 @@ message ControlMessage {
   string config_token = 12;
   // When true, static fields are omitted and must be restored from the matching token.
   bool config_unchanged = 13;
+  RuleDiagnosticTask rule_diagnostic = 14;
+  DDNSPreview ddns_preview = 15;
+}
+
+enum DiagnosticStatus {
+  DIAGNOSTIC_SKIPPED = 0;
+  DIAGNOSTIC_OK = 1;
+  DIAGNOSTIC_NOT_LISTENING = 2;
+  DIAGNOSTIC_CHANGED = 3;
+  DIAGNOSTIC_UNAVAILABLE = 4;
+  DIAGNOSTIC_TIMEOUT = 5;
+  DIAGNOSTIC_POLICY = 6;
+  DIAGNOSTIC_DNS = 7;
+  reserved 8, 9;
+  DIAGNOSTIC_OLD_AGENT = 10;
+  DIAGNOSTIC_BUSY = 11;
+  DIAGNOSTIC_PING_UNAVAILABLE = 12;
+}
+message RuleDiagnosticTask {
+  string id = 1;
+  int64 rule_id = 2;
+  int64 user_id = 3;
+  int64 ingress_node_id = 4;
+  int64 revision = 5;
+  string target = 6;
+  bool target_only = 7;
+  repeated string protected_hosts = 8;
+}
+message DiagnosticPingReply {
+  bool received = 1;
+  int32 elapsed_ms = 2;
+  int32 hop_limit = 3;
+  int32 bytes = 4;
+}
+message DiagnosticCheck {
+  DiagnosticStatus status = 1;
+  reserved 2;
+  repeated DiagnosticPingReply ping_replies = 3;
+}
+message RuleDiagnosticResult {
+  string id = 1;
+  DiagnosticCheck ingress = 2;
+  DiagnosticCheck tunnel = 3;
+  DiagnosticCheck target = 4;
+  int64 egress_node_id = 5;
 }
 
 message UserStateBaseline {
@@ -201,6 +268,7 @@ message NodeConfig {
  string tunnel_protocol = 15;
  TLSServerConfig tls = 16;
  DDNSConfig ddns = 17;
+ repeated DDNSConfig ddns_tasks = 100;
  repeated string proxy_trusted_cidrs = 18;
  repeated string target_deny_cidrs = 19;
  bool security_configured = 20;
@@ -216,6 +284,7 @@ message NodeConfig {
  bool brutal_enabled = 30;
  bool client_tcp_brutal_enabled = 31;
  MuxConfig mux = 32;
+ int64 refresh_addresses_unix = 34;
  bool proxy_nyanpass_compat = 33;
 }
 
@@ -268,6 +337,23 @@ message DDNSConfig {
  string ipv6_url = 12;
  string ip_source = 13;
  bool ignore_private_ips = 14;
+ int64 task_id = 15;
+ string device = 16;
+ string selection = 17;
+ string match = 18;
+ int32 ordinal = 19;
+ bool ignore_temporary = 20;
+}
+message DDNSPreview { string id = 1; DDNSConfig config = 2; }
+message DDNSAddress { string device = 1; string ip = 2; bool temporary = 3; }
+message DDNSPreviewResult {
+ string id = 1;
+ repeated DDNSAddress addresses = 2;
+ string local_ip = 3;
+ string ip = 4;
+ string device = 5;
+ string error = 6;
+ int64 elapsed_ms = 7;
 }
 message DDNSStatus {
  int64 generation = 1;
@@ -279,6 +365,7 @@ message DDNSStatus {
  string error = 7;
  string observed_ipv4 = 8;
  string observed_ipv6 = 9;
+ int64 task_id = 10;
 }
 
 message RandomConfig { string cipher = 1; string key = 2; }

@@ -59,7 +59,7 @@ func TestNodeLockGRPCManyNodesAndRecovery(t *testing.T) {
 	for i := range nodes {
 		n := &nodes[i]
 		n.token, n.instance = Secret(), Secret()
-		n.version = pb.CurrentVersion
+		n.version = pb.IncrementalUsageVersion - 1
 		if i == total-1 {
 			n.version = 5
 		} // Old supported Agent protocol.
@@ -157,7 +157,7 @@ func TestNodeLockGRPCManyNodesAndRecovery(t *testing.T) {
 	}
 	exchangeResult := make(chan error, 1)
 	go func() {
-		err := streams[1].Send(&pb.AgentMessage{ProtocolVersion: pb.CurrentVersion, InstanceId: nodes[1].instance})
+		err := streams[1].Send(&pb.AgentMessage{ProtocolVersion: pb.IncrementalUsageVersion - 1, InstanceId: nodes[1].instance})
 		if err == nil {
 			_, err = streams[1].Recv()
 		}
@@ -266,7 +266,7 @@ func TestNodeLockGRPCManyNodesAndRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reconnect after carrier loss: %v", err)
 	}
-	if err = recovered.Send(&pb.AgentMessage{ProtocolVersion: pb.CurrentVersion, InstanceId: nodes[0].instance}); err != nil {
+	if err = recovered.Send(&pb.AgentMessage{ProtocolVersion: pb.IncrementalUsageVersion - 1, InstanceId: nodes[0].instance}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = recovered.Recv(); err != nil {
@@ -275,10 +275,10 @@ func TestNodeLockGRPCManyNodesAndRecovery(t *testing.T) {
 	if _, err = p.Exec(ctx, `UPDATE nodes SET token_hash=$2 WHERE id=$1`, nodes[0].id, Hash(Secret())); err != nil {
 		t.Fatal(err)
 	}
-	if err = recovered.Send(&pb.AgentMessage{ProtocolVersion: pb.CurrentVersion, InstanceId: nodes[0].instance}); err != nil {
+	if err = recovered.Send(&pb.AgentMessage{ProtocolVersion: pb.IncrementalUsageVersion - 1, InstanceId: nodes[0].instance}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = recovered.Recv(); status.Code(err) != codes.FailedPrecondition {
+	if _, err = recovered.Recv(); status.Code(err) != codes.Unauthenticated {
 		t.Fatalf("revoked token accepted: %v", err)
 	}
 }

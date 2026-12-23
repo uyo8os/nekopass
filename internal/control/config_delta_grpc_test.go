@@ -53,7 +53,7 @@ func TestConfigDeltaRealGRPC(t *testing.T) {
 	}
 	stream, stop := open()
 	defer stop()
-	report := &pb.AgentMessage{InstanceId: instance, ProtocolVersion: pb.CurrentVersion, SupportsConfigDelta: true, RequestUsers: []int64{user}}
+	report := &pb.AgentMessage{InstanceId: instance, ProtocolVersion: pb.IncrementalUsageVersion - 1, SupportsConfigDelta: true, RequestUsers: []int64{user}}
 	exchange := func(stream pb.Control_ConnectClient) *pb.ControlMessage {
 		t.Helper()
 		if err := stream.Send(report); err != nil {

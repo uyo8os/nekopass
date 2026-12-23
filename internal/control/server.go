@@ -59,6 +59,8 @@ type Server struct {
 	diagnostics       diagnosticRegistry
 	nodeLocks         nodeLockManager
 	staticCacheBudget staticCacheBudget
+	pingDiagnostics   ruleDiagnostics
+	ddnsPreviews      ddnsPreviews
 }
 type loginBucket struct {
 	limiter *rate.Limiter
@@ -155,6 +157,11 @@ func (s *Server) Handler(static http.Handler) http.Handler {
 	api.HandleFunc("PUT /api/v1/admin/nodes/{id}/protocols", s.saveNodeProtocols)
 	api.HandleFunc("PUT /api/v1/admin/nodes/{id}/basic", s.saveNodeBasic)
 	api.HandleFunc("PUT /api/v1/admin/nodes/{id}/ddns", s.saveNodeDDNS)
+	api.HandleFunc("POST /api/v1/admin/nodes/{id}/ddns", s.saveNodeDDNS)
+	api.HandleFunc("POST /api/v1/admin/nodes/{id}/ddns/preview", s.previewDDNS)
+	api.HandleFunc("PUT /api/v1/admin/nodes/{id}/ddns/{task}", s.saveNodeDDNS)
+	api.HandleFunc("DELETE /api/v1/admin/nodes/{id}/ddns/{task}", s.deleteDDNS)
+	api.HandleFunc("POST /api/v1/admin/nodes/{id}/ddns/{task}/run", s.runNodeDDNS)
 	api.HandleFunc("POST /api/v1/admin/nodes/{id}/ddns/run", s.runNodeDDNS)
 	api.HandleFunc("GET /api/v1/profile", s.profile)
 	api.HandleFunc("GET /api/v1/profile/auto-renew", s.autoRenew)
@@ -188,6 +195,7 @@ func (s *Server) Handler(static http.Handler) http.Handler {
 	api.HandleFunc("GET /api/v1/admin/users", s.adminOnly(s.users))
 	api.HandleFunc("POST /api/v1/admin/users", s.saveUser)
 	api.HandleFunc("PUT /api/v1/admin/users/{id}", s.saveUser)
+	api.HandleFunc("PUT /api/v1/admin/users/{id}/traffic-reset", s.adminOnly(s.saveTrafficReset))
 	api.HandleFunc("GET /api/v1/admin/users/{userID}", s.managedUser(s.profile))
 	api.HandleFunc("GET /api/v1/admin/announcement", s.adminOnly(s.announcement))
 	api.HandleFunc("PUT /api/v1/admin/announcement", s.saveAnnouncement)
@@ -200,6 +208,7 @@ func (s *Server) Handler(static http.Handler) http.Handler {
 	api.HandleFunc("POST /api/v1/rules/batch", s.batchRules)
 	api.HandleFunc("POST /api/v1/rules/import", s.importRules)
 	api.HandleFunc("GET /api/v1/rules/stats", s.ruleStats)
+	api.HandleFunc("POST /api/v1/rules/{id}/diagnose", s.diagnoseRule)
 	api.HandleFunc("PUT /api/v1/nodes/{id}", s.saveNode)
 
 	api.HandleFunc("GET /api/v1/users", s.users)
@@ -209,8 +218,9 @@ func (s *Server) Handler(static http.Handler) http.Handler {
 	api.HandleFunc("POST /api/v1/nodes", s.saveNode)
 	api.HandleFunc("GET /api/v1/rules", s.rules)
 	api.HandleFunc("POST /api/v1/rules", s.saveRule)
-	api.HandleFunc("POST /api/v1/rules/{id}/diagnose", s.diagnoseRule)
+	api.HandleFunc("POST /api/v1/rules/{id}/ping", s.pingRule)
 	api.HandleFunc("PUT /api/v1/rules/{id}", s.saveRule)
+	api.HandleFunc("PATCH /api/v1/rules/{id}/name", s.renameRule)
 	api.HandleFunc("DELETE /api/v1/rules/{id}", s.deleteRule)
 	api.HandleFunc("GET /api/v1/rule-nodes", s.ruleNodes)
 	api.HandleFunc("GET /api/v1/rule-egress-groups", s.ruleEgressGroups)
@@ -247,10 +257,12 @@ func (s *Server) Handler(static http.Handler) http.Handler {
 	api.HandleFunc("POST /api/v1/admin/users/{userID}/rules", s.managedUser(s.saveRule))
 	api.HandleFunc("POST /api/v1/admin/users/{userID}/rules/{id}/diagnose", s.managedUser(s.diagnoseRule))
 	api.HandleFunc("PUT /api/v1/admin/users/{userID}/rules/{id}", s.managedUser(s.saveRule))
+	api.HandleFunc("PATCH /api/v1/admin/users/{userID}/rules/{id}/name", s.managedUser(s.renameRule))
 	api.HandleFunc("DELETE /api/v1/admin/users/{userID}/rules/{id}", s.managedUser(s.deleteRule))
 	api.HandleFunc("POST /api/v1/admin/users/{userID}/rules/batch", s.managedUser(s.batchRules))
 	api.HandleFunc("POST /api/v1/admin/users/{userID}/rules/import", s.managedUser(s.importRules))
 	api.HandleFunc("GET /api/v1/admin/users/{userID}/rules/stats", s.managedUser(s.ruleStats))
+	api.HandleFunc("POST /api/v1/admin/users/{userID}/rules/{id}/ping", s.managedUser(s.pingRule))
 	api.HandleFunc("GET /api/v1/admin/users/{userID}/rule-nodes", s.managedUser(s.ruleNodes))
 	api.HandleFunc("GET /api/v1/admin/users/{userID}/rule-egress-groups", s.managedUser(s.ruleEgressGroups))
 	api.HandleFunc("GET /api/v1/admin/users/{userID}/rule-ingress-groups", s.managedUser(s.ruleIngressGroups))

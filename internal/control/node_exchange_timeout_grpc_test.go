@@ -51,7 +51,7 @@ func TestNodeExchangeTimeoutReleasesLockAndStopsWork(t *testing.T) {
 		return stream
 	}
 	stream := open()
-	initial := &pb.AgentMessage{ProtocolVersion: pb.CurrentVersion, InstanceId: instance, AppliedRevision: 1}
+	initial := &pb.AgentMessage{ProtocolVersion: pb.IncrementalUsageVersion - 1, InstanceId: instance, AppliedRevision: 1}
 	if err := stream.Send(initial); err != nil {
 		t.Fatal(err)
 	}
@@ -74,7 +74,7 @@ func TestNodeExchangeTimeoutReleasesLockAndStopsWork(t *testing.T) {
 		}
 		held = append(held, c)
 	}
-	blocked := &pb.AgentMessage{ProtocolVersion: pb.CurrentVersion, InstanceId: instance, AppliedRevision: 999}
+	blocked := &pb.AgentMessage{ProtocolVersion: pb.IncrementalUsageVersion - 1, InstanceId: instance, AppliedRevision: 999}
 	if err := stream.Send(blocked); err != nil {
 		t.Fatal(err)
 	}
@@ -109,7 +109,7 @@ func TestNodeExchangeTimeoutReleasesLockAndStopsWork(t *testing.T) {
 		t.Fatalf("timed-out report was applied: revision=%d", revision)
 	}
 	reconnected := open()
-	if err := reconnected.Send(&pb.AgentMessage{ProtocolVersion: pb.CurrentVersion, InstanceId: instance, AppliedRevision: 2}); err != nil {
+	if err := reconnected.Send(&pb.AgentMessage{ProtocolVersion: pb.IncrementalUsageVersion - 1, InstanceId: instance, AppliedRevision: 2}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := reconnected.Recv(); err != nil {

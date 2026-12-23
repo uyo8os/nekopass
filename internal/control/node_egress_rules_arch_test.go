@@ -150,6 +150,7 @@ func TestNodeEgressRulesQueryEquivalent(t *testing.T) {
 		{"exit role disabled", `UPDATE node_group_members SET role='disabled' WHERE group_id=$1 AND node_id=$2`, []any{egress, nodes[2]}},
 		{"exit group disabled", `UPDATE node_groups SET enabled=false WHERE id=$1`, []any{egress}},
 		{"exit group revoked", `DELETE FROM user_node_groups WHERE user_id=$1 AND group_id=$2`, []any{f.user, egress}},
+		{"incremental ingress", `INSERT INTO incremental_nodes(node_id) VALUES($1)`, []any{nodes[0]}},
 		{"exit node revoked", `DELETE FROM user_node_groups WHERE user_id=$1 AND group_id=$2`, []any{f.user, nodeGrants[2]}},
 		{"all exit grants revoked", `DELETE FROM user_node_groups WHERE user_id=$1 AND group_id=ANY($2)`, []any{f.user, []int64{egress, nodeGrants[2]}}},
 		{"ingress node revoked", `DELETE FROM user_node_groups WHERE user_id=$1 AND group_id=$2`, []any{f.user, nodeGrants[0]}},

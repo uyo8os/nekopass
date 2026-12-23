@@ -18,7 +18,7 @@ func TestConfigCacheCrossServerDifferential(t *testing.T) {
 	user, plan := testUser(t, p, -1, 10, false)
 	var ingress, exit int64
 	for _, dst := range []*int64{&ingress, &exit} {
-		if err := p.QueryRow(ctx, `INSERT INTO nodes(name,token_hash,protocol_version,ingress_enabled,tunnel_exit_enabled,tunnel_public_host,tunnel_listen_port) VALUES($1,$2,$3,true,true,'exit.example',24443) RETURNING id`, Secret(), Secret(), pb.CurrentVersion).Scan(dst); err != nil {
+		if err := p.QueryRow(ctx, `INSERT INTO nodes(name,token_hash,protocol_version,ingress_enabled,tunnel_exit_enabled,tunnel_public_host,tunnel_listen_port) VALUES($1,$2,$3,true,true,'exit.example',24443) RETURNING id`, Secret(), Secret(), pb.IncrementalUsageVersion-1).Scan(dst); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -32,8 +32,9 @@ func TestConfigCacheCrossServerDifferential(t *testing.T) {
 	if err := p.QueryRow(ctx, `INSERT INTO rules(user_id,node_id,egress_node_id,listen_port,target_host,target_port) VALUES($1,$2,$3,32123,'example.com',443) RETURNING id`, user, ingress, exit).Scan(&rule); err != nil {
 		t.Fatal(err)
 	}
+	// Start with grant-based agents. Switching a node to incremental usage is one-way.
 	stable := Secret()
-	report := &pb.AgentMessage{InstanceId: stable, ProtocolVersion: pb.CurrentVersion, SupportsConfigDelta: true}
+	report := &pb.AgentMessage{InstanceId: stable, ProtocolVersion: pb.IncrementalUsageVersion - 1, SupportsConfigDelta: true}
 	warm := []*StreamServer{{Server: New(p)}, {Server: New(p)}}
 	caches := []*nodeStaticCache{{budget: &warm[0].Server.staticCacheBudget}, {budget: &warm[1].Server.staticCacheBudget}}
 	exitCaches := []*nodeStaticCache{{budget: &warm[0].Server.staticCacheBudget}, {budget: &warm[1].Server.staticCacheBudget}}
@@ -94,9 +95,9 @@ func TestConfigCacheCrossServerDifferential(t *testing.T) {
 			t.Fatalf("unchanged config was rebuilt on server %d", i)
 		}
 	}
-	report.ProtocolVersion = pb.CurrentVersion - 1
+	report.ProtocolVersion = pb.IncrementalUsageVersion - 2
 	check("local protocol downgrade")
-	report.ProtocolVersion = pb.CurrentVersion
+	report.ProtocolVersion = pb.IncrementalUsageVersion - 1
 	check("local protocol upgrade")
 	exec("UPDATE users SET quota_bytes=1000000 WHERE id=$1", user)
 	report.RequestUsers = []int64{user}
@@ -122,6 +123,8 @@ func TestConfigCacheCrossServerDifferential(t *testing.T) {
 	check("peer protocol downgrade")
 	exec("UPDATE nodes SET protocol_version=$2 WHERE id=$1", exit, pb.CurrentVersion)
 	check("peer protocol upgrade")
+	report.ProtocolVersion = pb.CurrentVersion
+	check("incremental ingress upgrade invalidates cached exit grants")
 	exec("UPDATE rules SET egress_node_id=NULL,egress_group_id=$2 WHERE id=$1", rule, exitGroup)
 	check("group exit route")
 	exec("UPDATE node_group_members SET weight=3 WHERE group_id=$1 AND node_id=$2", exitGroup, exit)

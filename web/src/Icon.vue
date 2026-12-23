@@ -1,7 +1,7 @@
 <script setup lang="ts">
 defineProps<{ name: string }>()
 const paths: Record<string, string> = {
- shop:'M4 7h16v14H4zM8 8V6a4 4 0 0 1 8 0v2', wallet:'M3 6h17v15H3zM3 6V3h14v3M15 11h7v5h-7z', orders:'M5 2h14v20l-3-2-4 2-4-2-3 2zM8 7h8M8 12h8M8 16h5',
+ ping:'M2 12h5l3-8 4 16 3-8h5', shop:'M4 7h16v14H4zM8 8V6a4 4 0 0 1 8 0v2', wallet:'M3 6h17v15H3zM3 6V3h14v3M15 11h7v5h-7z', orders:'M5 2h14v20l-3-2-4 2-4-2-3 2zM8 7h8M8 12h8M8 16h5',
  settings: 'M12 8a4 4 0 1 0 0 8 4 4 0 1 0 0-8M12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M5 19l2-2M17 7l2-2',
  home: 'm3 10 9-7 9 7M5 9v12h5v-7h4v7h5V9', user: 'M8 7a4 4 0 1 0 8 0 4 4 0 1 0-8 0M4 22v-3a8 8 0 0 1 16 0v3',
  rules: 'M8 6h13M8 12h13M8 18h13M3 6h.1M3 12h.1M3 18h.1', node: 'M3 4h18v13H3zM8 21h8M12 17v4', nodegroup: 'M12 3a2 2 0 1 0 0 4 2 2 0 1 0 0-4M4 17a2 2 0 1 0 0 4 2 2 0 1 0 0-4M20 17a2 2 0 1 0 0 4 2 2 0 1 0 0-4M12 7v4M4 17v-3a3 3 0 0 1 3-3h10a3 3 0 0 1 3 3v3',

@@ -50,7 +50,7 @@ func TestNodeExchangeTimeoutAfterTransactionBegins(t *testing.T) {
 		return stream
 	}
 	report := func(revision int64) *pb.AgentMessage {
-		return &pb.AgentMessage{ProtocolVersion: pb.CurrentVersion, InstanceId: instance, AppliedRevision: revision}
+		return &pb.AgentMessage{ProtocolVersion: pb.IncrementalUsageVersion - 1, InstanceId: instance, AppliedRevision: revision}
 	}
 	stream := open()
 	if err := stream.Send(report(1)); err != nil {
@@ -88,7 +88,7 @@ func TestNodeExchangeTimeoutAfterTransactionBegins(t *testing.T) {
 		if err := pool.QueryRow(ctx, `SELECT EXISTS (
  SELECT 1 FROM pg_stat_activity
  WHERE wait_event_type='Lock' AND $1=ANY(pg_blocking_pids(pid))
- AND query LIKE 'SELECT instance_id,token_hash,protocol_version FROM nodes%'
+ AND query LIKE 'SELECT instance_id,token_hash,protocol_version,% FROM nodes WHERE id=% FOR UPDATE'
 )`, blockerPID).Scan(&observed); err != nil {
 			t.Fatal(err)
 		}

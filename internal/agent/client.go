@@ -4,11 +4,15 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
+	"github.com/nekopass/nekopass/internal/handshakereplay"
 	pb "github.com/nekopass/nekopass/internal/protocol"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -16,65 +20,67 @@ func Run(ctx context.Context, e *Engine, server, token string) error {
 	if token == "" || server == "" {
 		return errors.New("server and node token required")
 	}
-	origin := server
-	server, err := e.redirectedControlEndpoint(origin)
+	target, transport, err := controlEndpoint(server)
 	if err != nil {
 		return err
 	}
-	c, err := e.state.Config()
+	conn, err := grpc.NewClient(target, grpc.WithTransportCredentials(transport), grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(16<<20), grpc.MaxCallSendMsgSize(16<<20)))
 	if err != nil {
 		return err
 	}
-	if err = e.Apply(c); err != nil {
-		return err
-	}
+	defer conn.Close()
+	client := pb.NewControlClient(conn)
+	ctx, cancel := context.WithCancel(metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+token))
+	defer cancel()
+	e.mu.Lock()
+	e.replay = &sharedHandshakeClaims{ctx: ctx, client: client, local: handshakereplay.NewMemory()}
+	e.mu.Unlock()
+	usageErrors := make(chan error, 1)
+	go func() {
+		if err := e.sendTraffic(ctx, client); err != nil {
+			usageErrors <- err
+			cancel()
+		}
+	}()
 	go e.collectProbe(ctx)
 	for ctx.Err() == nil {
-		target, transport, err := controlEndpoint(server)
-		if err != nil {
-			return err
+		err = runSession(ctx, e, client, server)
+		if status.Code(err) == codes.Unauthenticated {
+			e.Close()
+			return errors.New("node token rejected by the panel; forwarding stopped")
 		}
-		conn, err := grpc.NewClient(target, grpc.WithTransportCredentials(transport), grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(16<<20), grpc.MaxCallSendMsgSize(16<<20)))
-		if err != nil {
-			return err
-		}
-		err = runSession(ctx, e, pb.NewControlClient(conn), token, server)
-		conn.Close()
 		if ctx.Err() != nil {
 			break
 		}
-		var redirect *controlRedirect
-		if errors.As(err, &redirect) {
-			if err := e.saveControlEndpoint(origin, redirect.endpoint); err != nil {
-				return err
-			}
-			server = redirect.endpoint
-			slog.Info("control endpoint changed; reconnecting", "server", server)
-			continue
-		}
-		slog.Warn("control connection interrupted; retaining configuration and finite allowance", "error", err)
-		// Persist usage even while disconnected.
-		if _, err = e.Report(); err != nil {
-			return err
-		}
+		slog.Warn("control connection interrupted; keeping last received forwarding configuration", "error", err)
 		select {
 		case <-ctx.Done():
 		case <-time.After(2 * time.Second):
 		}
 	}
+	select {
+	case err := <-usageErrors:
+		e.Close()
+		return err
+	default:
+	}
 	return nil
 }
-func runSession(parent context.Context, e *Engine, client pb.ControlClient, token, server string) error {
-	ctx, cancel := context.WithCancel(metadata.AppendToOutgoingContext(parent, "authorization", "Bearer "+token))
+func runSession(parent context.Context, e *Engine, client pb.ControlClient, server string) error {
+	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	stream, err := client.Connect(ctx)
 	if err != nil {
 		return err
 	}
 	diagnostics := newDiagnosticSession(ctx, e)
-	// A reconnect always starts with an empty cache; persisted configuration is
-	// intentionally not used to negotiate a delta with a different panel.
+	// A reconnect always negotiates a fresh static configuration.
 	var configs streamConfigCache
+	// Each stream exchange acknowledges the previous observations. On reconnect
+	// the first report includes all current samples, including any missed reply.
+	var sent map[int64]*pb.DDNSStatus
+	previews := make(chan *pb.DDNSPreviewResult, 1)
+	pingResults := make(chan *pb.RuleDiagnosticResult, 1)
 	for {
 		report, err := e.Report()
 		if err != nil {
@@ -86,6 +92,26 @@ func runSession(parent context.Context, e *Engine, client pb.ControlClient, toke
 		// return value. Do not acknowledge a configuration until it is healthy;
 		// requesting a full frame also preserves the existing retry behavior.
 		report.AppliedConfigToken = configs.appliedToken(report.Error)
+		select {
+		case report.RuleDiagnostic = <-pingResults:
+		default:
+		}
+		select {
+		case report.DdnsPreview = <-previews:
+		default:
+		}
+		if len(report.DdnsReports) > 0 || len(sent) > 0 {
+			next := make(map[int64]*pb.DDNSStatus, len(report.DdnsReports))
+			changed := report.DdnsReports[:0]
+			for _, s := range report.DdnsReports {
+				next[s.TaskId] = s
+				if sent[s.TaskId] != s {
+					changed = append(changed, s)
+				}
+			}
+			report.DdnsReports = changed
+			sent = next
+		}
 		// Cancel an unresponsive stream rather than trusting TCP keepalive indefinitely.
 		watchdog := time.AfterFunc(8*time.Second, cancel)
 		if err = stream.Send(report); err != nil {
@@ -103,17 +129,17 @@ func runSession(parent context.Context, e *Engine, client pb.ControlClient, toke
 			return err
 		}
 		tasks := config.DiagnosticTasks
-		config.DiagnosticTasks = nil // Diagnostic requests are ephemeral, never persist them with the node configuration.
+		config.DiagnosticTasks = nil // Schedule ephemeral tasks separately from the forwarding configuration.
 		if err = e.Apply(config); err != nil {
 			return err
 		}
 		configs.token, configs.static = token, static
 		diagnostics.schedule(config, tasks)
-		if config.ControlEndpoint != "" && config.ControlEndpoint != server {
-			if _, _, err := controlEndpoint(config.ControlEndpoint); err != nil {
-				return err
-			}
-			return &controlRedirect{endpoint: config.ControlEndpoint}
+		if task := config.DdnsPreview; task != nil {
+			e.previewDDNS(ctx, task, previews)
+		}
+		if task := config.RuleDiagnostic; task != nil {
+			e.startRuleDiagnostic(ctx, task, server, pingResults)
 		}
 		select {
 		case <-ctx.Done():
@@ -157,9 +183,70 @@ func (cache *streamConfigCache) materialize(in *pb.ControlMessage) (*pb.ControlM
 	} else if token != "" {
 		static = proto.Clone(&pb.ControlMessage{Node: in.Node, Rules: in.Rules, TunnelLinks: in.TunnelLinks, EgressRules: in.EgressRules}).(*pb.ControlMessage)
 	}
-	// These markers are transport metadata; persisting them would unnecessarily
-	// dirty the state file and make a session-specific token look durable.
+	// Keep session-specific transport metadata out of the applied configuration.
 	in.ConfigToken = ""
 	in.ConfigUnchanged = false
 	return in, token, static, nil
+}
+
+func (e *Engine) sendTraffic(ctx context.Context, client pb.ControlClient) error {
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	var lastWarning time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-tick.C:
+		}
+		for range e.usage.batchCount() {
+			batch := e.usage.next()
+			if batch == nil || ctx.Err() != nil {
+				break
+			}
+			request, cancel := context.WithTimeout(ctx, 8*time.Second)
+			receipt, err := client.ReportTraffic(request, batch)
+			cancel()
+			if status.Code(err) == codes.Unauthenticated {
+				return errors.New("node token rejected by the panel; forwarding stopped")
+			}
+			if err != nil || !e.usage.acknowledge(receipt) {
+				if ctx.Err() == nil && time.Since(lastWarning) >= 30*time.Second {
+					slog.Warn("traffic batch not acknowledged; will retry", "error", err)
+					lastWarning = time.Now()
+				}
+				break
+			}
+		}
+	}
+}
+
+type sharedHandshakeClaims struct {
+	ctx        context.Context
+	client     pb.ControlClient
+	local      *handshakereplay.Memory
+	retryAfter atomic.Int64
+}
+
+func (s *sharedHandshakeClaims) Claim(digest [32]byte, expires int64) (bool, error) {
+	if err := s.ctx.Err(); err != nil {
+		return false, err
+	}
+	claimed, err := s.local.Claim(digest, expires)
+	if err != nil || !claimed {
+		return claimed, err
+	}
+	if time.Now().UnixNano() < s.retryAfter.Load() {
+		return true, nil
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, time.Second)
+	defer cancel()
+	reply, err := s.client.ClaimHandshake(ctx, &pb.HandshakeClaim{Digest: digest[:], ExpiresUnix: expires})
+	switch status.Code(err) {
+	case codes.Unavailable, codes.DeadlineExceeded, codes.Unknown:
+		// A running node continues using its replay window while the panel is unreachable.
+		s.retryAfter.Store(time.Now().Add(time.Second).UnixNano())
+		return true, nil
+	}
+	return reply.GetClaimed(), err
 }

@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -129,15 +128,7 @@ func TestDiagnosticRealAgentControlStream(t *testing.T) {
 	pb.RegisterControlServer(grpcServer, &control.StreamServer{Server: s})
 	go grpcServer.Serve(listen)
 	defer grpcServer.Stop()
-	state, err := OpenState(filepath.Join(t.TempDir(), "state.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer state.Close()
-	engine, err := NewEngine(state, 100)
-	if err != nil {
-		t.Fatal(err)
-	}
+	engine := NewEngine(100)
 	runCtx, cancel := context.WithCancel(ctx)
 	done := make(chan error, 1)
 	go func() { done <- Run(runCtx, engine, "http://"+listen.Addr().String(), key) }()
@@ -172,13 +163,6 @@ func TestDiagnosticRealAgentControlStream(t *testing.T) {
 	}
 	if len(output.Links) != 2 || output.Links[0].Status != "reachable" || output.Links[0].Latency == nil || output.Links[1].Status != "unreachable" {
 		t.Fatalf("real agent results: %s", w.Body.String())
-	}
-	saved, err := state.Config()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(saved.DiagnosticTasks) != 0 {
-		t.Fatal("ephemeral diagnostic task persisted")
 	}
 	var traffic int64
 	if err := pool.QueryRow(ctx, `SELECT COALESCE((SELECT traffic FROM rule_usage WHERE rule_id=$1),0)`, created.ID).Scan(&traffic); err != nil || traffic != 0 {

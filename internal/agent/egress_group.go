@@ -24,7 +24,7 @@ var errTunnelTarget = errors.New("tunnel target unavailable")
 func peerRule(r *pb.Rule, p *pb.EgressPeer) *pb.Rule {
 	// Dialing needs only authentication and peer configuration. Cloning the
 	// entire rule here would copy every peer's certificate once per candidate.
-	return &pb.Rule{Id: r.Id, UserId: r.UserId, IngressNodeId: r.IngressNodeId, QuotaEpoch: r.QuotaEpoch, Protocol: r.Protocol, TrafficRate: p.TrafficRate, MeteringConfigured: r.MeteringConfigured, EgressNodeId: p.NodeId, TunnelHost: p.Host, TunnelPort: p.Port, TunnelToken: p.Token, TunnelProtocol: p.Protocol, Tls: p.Tls, Random: p.Random, Congestion: p.Congestion, Mux: p.Mux}
+	return &pb.Rule{Id: r.Id, UserId: r.UserId, IngressNodeId: r.IngressNodeId, QuotaEpoch: r.QuotaEpoch, Protocol: r.Protocol, TrafficRate: p.TrafficRate, BillingRouteId: p.BillingRouteId, MeteringConfigured: r.MeteringConfigured, EgressNodeId: p.NodeId, TunnelHost: p.Host, TunnelPort: p.Port, TunnelToken: p.Token, TunnelProtocol: p.Protocol, Tls: p.Tls, Random: p.Random, Congestion: p.Congestion, Mux: p.Mux}
 }
 func peerKey(r *pb.Rule) string {
 	return fmt.Sprint(r.EgressNodeId) + "/" + r.TunnelToken + "/" + h2PoolKey(r)
@@ -337,7 +337,7 @@ func (m *egressManager) dial(ctx, lifetime context.Context, r *pb.Rule, target s
 			m.outcome(key, err)
 		}
 		if err == nil {
-			return &billedConn{Conn: c, rate: ruleRate(v)}, release, nil
+			return &billedConn{Conn: c, rate: ruleRate(v), billingRoute: v.BillingRouteId}, release, nil
 		}
 		release()
 		if errors.Is(err, errTunnelTarget) {
@@ -408,22 +408,7 @@ func (m *egressManager) run() {
 					defer func() { <-slots; m.mu.Lock(); h.probing = false; m.mu.Unlock() }()
 					ctx, cancel := context.WithTimeout(m.ctx, 2*time.Second)
 					defer cancel()
-					c, err := dialEgress(ctx, ctx, r, tunnelHealthTarget, r.Protocol == "udp", m.h2, m.queued)
-					if err == nil {
-						if tunnel.UDP(r.TunnelProtocol) { // Native datagrams acknowledge before the DTLS/target stage.
-							_ = c.SetDeadline(time.Now().Add(time.Second))
-							_, err = c.Write([]byte{0})
-							if err == nil {
-								var b [1]byte
-								var n int
-								n, err = c.Read(b[:])
-								if err == nil && (n != 1 || b[0] != 0) {
-									err = errors.New("invalid health response")
-								}
-							}
-						}
-						c.Close()
-					}
+					err := probeEgress(ctx, r, m.h2, m.queued)
 					if m.ctx.Err() == nil {
 						m.probeOutcome(key, h, r, err)
 					}
@@ -432,6 +417,28 @@ func (m *egressManager) run() {
 			m.mu.Unlock()
 		}
 	}
+}
+
+func probeEgress(ctx context.Context, r *pb.Rule, h2 *h2Transport, queued *atomic.Int64) error {
+	c, err := dialEgress(ctx, ctx, r, tunnelHealthTarget, r.Protocol == "udp", h2, queued)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	if !tunnel.UDP(r.TunnelProtocol) {
+		return nil
+	}
+	// Native datagrams acknowledge before the DTLS/target stage.
+	_ = c.SetDeadline(time.Now().Add(time.Second))
+	if _, err = c.Write([]byte{0}); err != nil {
+		return err
+	}
+	var b [1]byte
+	n, err := c.Read(b[:])
+	if err == nil && (n != 1 || b[0] != 0) {
+		return errors.New("invalid health response")
+	}
+	return err
 }
 func (m *egressManager) close() { m.cancel(); <-m.done }
 

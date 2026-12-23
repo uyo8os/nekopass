@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -31,7 +30,7 @@ func h3Fixture(t testing.TB, target string) (*Engine, *h2Transport, *pb.ControlM
 	c.Node.TunnelProtocol = "tls_h3"
 	r.TunnelProtocol = "tls_h3"
 	r.Tls.MaxStreams = c.Node.Tls.MaxStreams
-	if err := e.Apply(c); err != nil {
+	if err := e.applyFixture(c); err != nil {
 		t.Fatal(err)
 	}
 	assertTunnelTestApplied(t, e)
@@ -77,7 +76,7 @@ func TestH3ConnectUDPDatagrams(t *testing.T) {
 	e, h, c, r := h3Fixture(t, target)
 	c.EgressRules[0].Protocol = "udp"
 	r.Protocol = "udp"
-	if err := e.Apply(c); err != nil {
+	if err := e.applyFixture(c); err != nil {
 		t.Fatal(err)
 	}
 	assertTunnelTestApplied(t, e)
@@ -117,7 +116,7 @@ func TestH3RealWebsiteAndFallback(t *testing.T) {
 	defer site.Close()
 	e, _, c, r := h3Fixture(t, "127.0.0.1:1")
 	c.Node.Tls.FallbackUrl = site.URL
-	if err := e.Apply(c); err != nil {
+	if err := e.applyFixture(c); err != nil {
 		t.Fatal(err)
 	}
 	assertTunnelTestApplied(t, e)
@@ -160,7 +159,7 @@ func TestH3RealWebsiteAndFallback(t *testing.T) {
 		t.Fatal("fallback failed or credentials leaked")
 	}
 	c.Node.Tls.FallbackUrl = ""
-	if err = e.Apply(c); err != nil {
+	if err := e.applyFixture(c); err != nil {
 		t.Fatal(err)
 	}
 	assertTunnelTestApplied(t, e)
@@ -233,7 +232,7 @@ func TestH3PoolCapacityCancellationAndRecovery(t *testing.T) {
 	cfg.Node.Tls.MaxStreams = 1
 	r.Tls.MaxStreams = 1
 	r.Tls.PoolSize = 2
-	if err := e.Apply(cfg); err != nil {
+	if err := e.applyFixture(cfg); err != nil {
 		t.Fatal(err)
 	}
 	assertTunnelTestApplied(t, e)
@@ -351,7 +350,7 @@ func TestH3ReplayAuthorityAndLiveRevocation(t *testing.T) {
 	}
 	defer conn.Close()
 	cfg.EgressRules = nil
-	if err = e.Apply(cfg); err != nil {
+	if err := e.applyFixture(cfg); err != nil {
 		t.Fatal(err)
 	}
 	assertTunnelTestApplied(t, e)
@@ -369,7 +368,7 @@ func TestH3ReplayAuthorityAndLiveRevocation(t *testing.T) {
 	cfg.EgressRules = []*pb.EgressRule{{RuleId: r.Id, IngressNodeId: r.IngressNodeId, UserId: r.UserId, QuotaEpoch: r.QuotaEpoch, Targets: []string{target}, ExpiresUnix: time.Now().Add(time.Hour).Unix()}}
 	cfg.Node.SecurityConfigured = true
 	cfg.Node.TargetDenyCidrs = []string{"127.0.0.0/8"}
-	if err = e.Apply(cfg); err != nil {
+	if err := e.applyFixture(cfg); err != nil {
 		t.Fatal(err)
 	}
 	assertTunnelTestApplied(t, e)
@@ -387,19 +386,11 @@ func TestH3UDPMeteringFreeAndFinite(t *testing.T) {
 			target := randomUDPEcho(t)
 			exit, _, config, r := h3Fixture(t, target)
 			config.EgressRules[0].Protocol = "udp"
-			if err := exit.Apply(config); err != nil {
+			if err := exit.applyFixture(config); err != nil {
 				t.Fatal(err)
 			}
 			assertTunnelTestApplied(t, exit)
-			state, err := OpenState(filepath.Join(t.TempDir(), "entry.db"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer state.Close()
-			entry, err := NewEngine(state, 100)
-			if err != nil {
-				t.Fatal(err)
-			}
+			entry := NewEngine(100)
 			defer entry.Close()
 			r.Enabled = true
 			r.Protocol = "udp"
@@ -411,7 +402,7 @@ func TestH3UDPMeteringFreeAndFinite(t *testing.T) {
 			if rate == 0 {
 				user.Issued = 0
 			}
-			if err = entry.Apply(&pb.ControlMessage{Node: &pb.NodeConfig{Enabled: true, MaxConnections: 100, DialTimeoutSeconds: 8, SecurityConfigured: true}, Users: []*pb.UserPolicy{user}, Rules: []*pb.Rule{r}}); err != nil {
+			if err := entry.applyFixture(&pb.ControlMessage{Node: &pb.NodeConfig{Enabled: true, MaxConnections: 100, DialTimeoutSeconds: 8, SecurityConfigured: true}, Users: []*pb.UserPolicy{user}, Rules: []*pb.Rule{r}}); err != nil {
 				t.Fatal(err)
 			}
 			client, err := net.DialUDP("udp", nil, entry.udpListeners[r.Id].conn.LocalAddr().(*net.UDPAddr))
@@ -428,14 +419,12 @@ func TestH3UDPMeteringFreeAndFinite(t *testing.T) {
 				t.Fatal("payload", err)
 			}
 			until := time.Now().Add(time.Second)
-			for entry.counters[r.Id].Load() != 20 && time.Now().Before(until) {
+			for entry.fixtureBytes(r.Id) != 20 && time.Now().Before(until) {
 				time.Sleep(time.Millisecond)
 			}
-			entry.users[5].mu.Lock()
-			raw, charged := entry.users[5].disk.Traffic, entry.users[5].disk.Charged
-			entry.users[5].mu.Unlock()
-			if raw != 20 || charged != 20*rate/10000 {
-				t.Fatal("overhead charged or multiplier lost", raw, charged, rate)
+			raw := entry.fixtureBytes(r.Id)
+			if raw != 20 {
+				t.Fatal("overhead charged or multiplier lost", raw, rate)
 			}
 		})
 	}

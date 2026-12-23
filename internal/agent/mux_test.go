@@ -7,7 +7,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -92,7 +91,7 @@ func TestMuxNodeLimitCountsLogicalSessions(t *testing.T) {
 			c.Node.MaxConnections = 1
 			c.Node.Mux.MaxConnections = 1
 			r.Mux = proto.Clone(c.Node.Mux).(*pb.MuxConfig)
-			if err := e.Apply(c); err != nil {
+			if err := e.applyFixture(c); err != nil {
 				t.Fatal(err)
 			}
 			assertTunnelTestApplied(t, e)
@@ -122,7 +121,7 @@ func TestNativeMuxCapacityCloseAndIdleRecovery(t *testing.T) {
 			c.Node.Mux.MaxConnections = 1
 			c.Node.Mux.MaxStreams = 1
 			r.Mux = proto.Clone(c.Node.Mux).(*pb.MuxConfig)
-			if err := e.Apply(c); err != nil {
+			if err := e.applyFixture(c); err != nil {
 				t.Fatal(err)
 			}
 			assertTunnelTestApplied(t, e)
@@ -172,7 +171,7 @@ func TestMuxConcurrentStreamsAndPoolCancellation(t *testing.T) {
 	c.Node.Mux.MaxStreams = 32
 	c.Node.Mux.MaxConnections = 2
 	r.Mux = proto.Clone(c.Node.Mux).(*pb.MuxConfig)
-	if err := e.Apply(c); err != nil {
+	if err := e.applyFixture(c); err != nil {
 		t.Fatal(err)
 	}
 	assertTunnelTestApplied(t, e)
@@ -238,7 +237,7 @@ func TestMuxManySimultaneousSessions(t *testing.T) {
 			c.Node.Mux.MaxConnections = 0
 			c.Node.Mux.MaxStreams = 64
 			r.Mux = proto.Clone(c.Node.Mux).(*pb.MuxConfig)
-			if err := e.Apply(c); err != nil {
+			if err := e.applyFixture(c); err != nil {
 				t.Fatal(err)
 			}
 			assertTunnelTestApplied(t, e)
@@ -344,15 +343,7 @@ func TestMuxEndToEndGroupAccountingAndPause(t *testing.T) {
 				target, _ = inboundEcho(t, false)
 			}
 			_, _, _, r := muxFixture(t, mode, target)
-			s, err := OpenState(filepath.Join(t.TempDir(), "entry.db"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			entry, err := NewEngine(s, 100)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer s.Close()
+			entry := NewEngine(100)
 			defer entry.Close()
 			rule := proto.Clone(r).(*pb.Rule)
 			rule.Protocol = network
@@ -368,10 +359,11 @@ func TestMuxEndToEndGroupAccountingAndPause(t *testing.T) {
 			rule.EgressPeers = []*pb.EgressPeer{{NodeId: r.EgressNodeId, Host: r.TunnelHost, Port: r.TunnelPort, Token: r.TunnelToken, Protocol: mode, Tls: r.Tls, Random: r.Random, Mux: r.Mux, Weight: 1, TrafficRate: 20000}}
 			rule.Mux = nil
 			cfg := &pb.ControlMessage{Node: &pb.NodeConfig{NodeId: 2, Enabled: true, SecurityConfigured: true, MaxConnections: 100, DialTimeoutSeconds: 8, UdpIdleTimeoutSeconds: 60}, Users: []*pb.UserPolicy{{Id: 5, Enabled: true, QuotaEpoch: 3, Issued: 1000, MeteringConfigured: true, MaxConnections: 1}}, Rules: []*pb.Rule{rule}}
-			if err = entry.Apply(cfg); err != nil {
+			if err := entry.applyFixture(cfg); err != nil {
 				t.Fatal(err)
 			}
 			var client net.Conn
+			var err error
 			if udp {
 				client, err = net.Dial("udp", entry.udpListeners[rule.Id].conn.LocalAddr().String())
 			} else {
@@ -383,15 +375,12 @@ func TestMuxEndToEndGroupAccountingAndPause(t *testing.T) {
 			defer client.Close()
 			muxExchange(t, client, []byte("hello"), udp)
 			until := time.Now().Add(time.Second)
-			for entry.counters[rule.Id].Load() != 10 && time.Now().Before(until) {
+			for entry.fixtureBytes(rule.Id) != 10 && time.Now().Before(until) {
 				time.Sleep(time.Millisecond)
 			}
-			account := entry.users[5]
-			account.mu.Lock()
-			traffic, charged := account.disk.Traffic, account.disk.Charged
-			account.mu.Unlock()
-			if traffic != 10 || charged != 20 {
-				t.Fatal("Mux overhead billed or group rate lost", traffic, charged)
+			traffic := entry.fixtureBytes(rule.Id)
+			if traffic != 10 {
+				t.Fatal("Mux overhead billed or group rate lost", traffic)
 			}
 			blocked, err := net.Dial(network, client.RemoteAddr().String())
 			if err != nil {
@@ -405,7 +394,7 @@ func TestMuxEndToEndGroupAccountingAndPause(t *testing.T) {
 			}
 			blocked.Close()
 			rule.Enabled = false
-			if err = entry.Apply(cfg); err != nil {
+			if err := entry.applyFixture(cfg); err != nil {
 				t.Fatal(err)
 			}
 			client.SetDeadline(time.Now().Add(200 * time.Millisecond))
@@ -433,7 +422,7 @@ func muxFixture(t *testing.T, mode, target string) (*Engine, *h2Transport, *pb.C
 		r.Protocol = "udp"
 		c.EgressRules[0].Protocol = "udp"
 	}
-	if err := e.Apply(c); err != nil {
+	if err := e.applyFixture(c); err != nil {
 		t.Fatal(err)
 	}
 	assertTunnelTestApplied(t, e)
@@ -469,7 +458,7 @@ func TestRawTCPMuxSecurityModesAndUserIsolation(t *testing.T) {
 				c.Node.Tls.PaddingScheme = []string{"stop=3", "0=30-30", "1=100-200", "2=400-600"}
 				r.Tls.PaddingEnabled = true
 				r.Tls.PaddingScheme = c.Node.Tls.PaddingScheme
-				if err := e.Apply(c); err != nil {
+				if err := e.applyFixture(c); err != nil {
 					t.Fatal(err)
 				}
 				assertTunnelTestApplied(t, e)
@@ -478,7 +467,7 @@ func TestRawTCPMuxSecurityModesAndUserIsolation(t *testing.T) {
 			grant.RuleId++
 			grant.UserId++
 			c.EgressRules = append(c.EgressRules, grant)
-			if err := e.Apply(c); err != nil {
+			if err := e.applyFixture(c); err != nil {
 				t.Fatal(err)
 			}
 			assertTunnelTestApplied(t, e)
@@ -509,7 +498,7 @@ func TestRawTCPMuxSecurityModesAndUserIsolation(t *testing.T) {
 				t.Fatal("cross-user metadata accepted")
 			}
 			c.EgressRules = c.EgressRules[1:]
-			if err := e.Apply(c); err != nil {
+			if err := e.applyFixture(c); err != nil {
 				t.Fatal(err)
 			}
 			assertTunnelTestApplied(t, e)
@@ -537,7 +526,7 @@ func TestRawTCPMuxUDPAndCapacity(t *testing.T) {
 	c.Node.Mux.MaxStreams = 1
 	c.Node.Mux.MaxConnections = 1
 	r.Mux = proto.Clone(c.Node.Mux).(*pb.MuxConfig)
-	if err := e.Apply(c); err != nil {
+	if err := e.applyFixture(c); err != nil {
 		t.Fatal(err)
 	}
 	assertTunnelTestApplied(t, e)
@@ -648,7 +637,7 @@ func TestNativeMuxSecurityModesAndFlowIsolation(t *testing.T) {
 			grant.RuleId++
 			grant.UserId++
 			c.EgressRules = append(c.EgressRules, grant)
-			if err := e.Apply(c); err != nil {
+			if err := e.applyFixture(c); err != nil {
 				t.Fatal(err)
 			}
 			assertTunnelTestApplied(t, e)

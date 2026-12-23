@@ -55,7 +55,7 @@ func TestNodeIdleStreamReleasesLock(t *testing.T) {
 		streamCtx, stop := context.WithCancel(metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+n.token))
 		stream, err := client.Connect(streamCtx)
 		if err == nil {
-			err = stream.Send(&pb.AgentMessage{ProtocolVersion: pb.CurrentVersion, InstanceId: n.instance})
+			err = stream.Send(&pb.AgentMessage{ProtocolVersion: pb.IncrementalUsageVersion - 1, InstanceId: n.instance})
 		}
 		if err == nil {
 			_, err = stream.Recv()
@@ -86,7 +86,7 @@ func TestNodeIdleStreamReleasesLock(t *testing.T) {
 				heartbeatsDone <- nil
 				return
 			case <-ticker.C:
-				if err := active.Send(&pb.AgentMessage{ProtocolVersion: pb.CurrentVersion, InstanceId: nodes[1].instance}); err != nil {
+				if err := active.Send(&pb.AgentMessage{ProtocolVersion: pb.IncrementalUsageVersion - 1, InstanceId: nodes[1].instance}); err != nil {
 					heartbeatsDone <- err
 					return
 				}
@@ -117,7 +117,7 @@ func TestNodeIdleStreamReleasesLock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reconnect after idle stream expires: %v", err)
 	}
-	if err = recovered.Send(&pb.AgentMessage{ProtocolVersion: pb.CurrentVersion, InstanceId: nodes[0].instance}); err != nil {
+	if err = recovered.Send(&pb.AgentMessage{ProtocolVersion: pb.IncrementalUsageVersion - 1, InstanceId: nodes[0].instance}); err != nil {
 		t.Fatalf("send after recovery: %v", err)
 	}
 	if _, err = recovered.Recv(); err != nil {

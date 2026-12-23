@@ -40,8 +40,8 @@ Legacy installation credential (compatibility only):
   -h, --help                  Show this help
 
 New hosts install normally; existing services overwrite the binary and agent.env.
-Supplied --server/--token values replace old connection settings. Local accounting
-state is retained when using the same credentials. No bandwidth/port/resource flags are needed:
+Supplied --server/--token values replace old connection settings.
+No bandwidth/port/resource flags are needed:
 those settings are delivered by the control panel.
 The release installer also installs the service menu: nekopassctl
 HELP
@@ -249,6 +249,11 @@ REPORTED_VERSION=$(awk '{print $2}' "$WORK/version-check")
 [[ "$REPORTED_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'Unexpected release version'
 [[ "$VERSION" == latest || "$VERSION" == "$REPORTED_VERSION" ]] || die 'Downloaded binary version mismatch'
 VERSION=$REPORTED_VERSION
+AGENT_RUNTIME_ARGS="-state $STATE_DIR/state.db"
+if "$WORK/agent" -h 2>&1 | grep -q -- '-runtime-dir'; then
+ AGENT_RUNTIME_ARGS="-runtime-dir $STATE_DIR"
+ RESET_STATE=0
+fi
 id -u "$SERVICE" >/dev/null 2>&1 || useradd --system --user-group --home-dir /nonexistent --shell /usr/sbin/nologin "$SERVICE"
 install -d -m 755 "$(dirname "$BIN")" "$CONFIG_DIR"
 for key in binary env unit; do
@@ -292,7 +297,7 @@ Type=simple
 User=$SERVICE
 Group=$SERVICE
 EnvironmentFile=$ENV_FILE
-ExecStart=$BIN -state $STATE_DIR/state.db
+ExecStart=$BIN $AGENT_RUNTIME_ARGS
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=30
