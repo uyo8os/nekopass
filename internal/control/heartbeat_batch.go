@@ -183,7 +183,12 @@ func applyRuleUsageBatch(ctx context.Context, tx pgx.Tx, nodeID int64, usage []*
 		}
 	}
 	if len(eventRules) > 0 {
-		_, err = tx.Exec(ctx, `INSERT INTO rule_traffic_minute(bucket_at,node_id,rule_id,user_id,traffic_bytes)
+		_, err = tx.Exec(ctx, `WITH samples AS (
+ SELECT r.ingress_group_id AS group_id,floor(extract(epoch FROM now()))::bigint AS second_at,d.bytes
+ FROM unnest($2::bigint[],$4::bigint[]) d(rule_id,bytes)
+ JOIN rules r ON r.id=d.rule_id WHERE r.ingress_group_id IS NOT NULL
+ ),`+recordPauseSamplesSQL+`
+ INSERT INTO rule_traffic_minute(bucket_at,node_id,rule_id,user_id,traffic_bytes)
  SELECT date_trunc('minute',now(),'UTC'),$1::bigint,rule_id,user_id,sum(traffic)::bigint
  FROM unnest($2::bigint[],$3::bigint[],$4::bigint[]) AS x(rule_id,user_id,traffic)
  GROUP BY rule_id,user_id

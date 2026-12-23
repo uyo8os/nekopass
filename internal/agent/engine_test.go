@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -72,6 +73,79 @@ func TestTCPHalfCloseAndBidirectionalAccounting(t *testing.T) {
 		t.Fatalf("double-count or missing data: %d", got)
 	}
 }
+func TestIngressPauseClosesOnlySelectedListeners(t *testing.T) {
+	target, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	go func() {
+		for {
+			c, err := target.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				_, _ = io.Copy(c, c)
+			}()
+		}
+	}()
+	e := NewEngine(100)
+	defer e.Close()
+	config := &pb.ControlMessage{Users: []*pb.UserPolicy{{Id: 1, Enabled: true, SpeedBps: 1 << 30, MaxConnections: 100}}}
+	for i, protocol := range []string{"tcp", "udp", "tcp"} {
+		config.Rules = append(config.Rules, &pb.Rule{Id: int64(i + 1), UserId: 1, Protocol: protocol, Enabled: true,
+			ListenHost: "127.0.0.1", TargetHost: "127.0.0.1", TargetPort: int32(target.Addr().(*net.TCPAddr).Port)})
+	}
+	apply := func(enabled bool) {
+		t.Helper()
+		config.Rules[0].Enabled, config.Rules[1].Enabled = enabled, enabled
+		if err := e.applyFixture(config); err != nil {
+			t.Fatal(err)
+		}
+		if (e.listeners[1] != nil) != enabled || (e.udpListeners[2] != nil) != enabled || e.listeners[3] == nil {
+			t.Fatal("unexpected listener set", e.syncError)
+		}
+	}
+	dial := func(id int64) net.Conn {
+		t.Helper()
+		c, err := net.DialTimeout("tcp", e.listeners[id].ln.Addr().String(), 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		return c
+	}
+	echo := func(c net.Conn) {
+		t.Helper()
+		c.SetDeadline(time.Now().Add(3 * time.Second))
+		if _, err := c.Write([]byte("ok")); err != nil {
+			t.Fatal(err)
+		}
+		var data [2]byte
+		if _, err := io.ReadFull(c, data[:]); err != nil || string(data[:]) != "ok" {
+			t.Fatal(err)
+		}
+	}
+	apply(true)
+	first, other := dial(1), dial(3)
+	echo(first)
+	echo(other)
+	apply(false)
+	first.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err = first.Read(make([]byte, 1)); err == nil || os.IsTimeout(err) {
+		t.Fatalf("paused connection not closed: %v", err)
+	}
+	echo(other)
+	apply(true)
+	echo(dial(1))
+	echo(other)
+	if _, err = e.Report(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestSharedLimiter(t *testing.T) {
 	a := testAccount(128 << 10)
 	a.limiter.SetBurst(BufferSize)

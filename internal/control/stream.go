@@ -732,6 +732,10 @@ func (s *StreamServer) buildControlSnapshot(ctx context.Context, tx pgx.Tx, node
 			}
 		}
 	}
+	// Pause is a per-member overlay, never part of the shared static snapshot.
+	if e = applyIngressPauses(ctx, tx, nodeID, r.Error == "", out); e != nil {
+		return nil, e
+	}
 	if e = appendMeteringControl(ctx, tx, nodeID, r.ProtocolVersion, out); e != nil {
 		return nil, e
 	}

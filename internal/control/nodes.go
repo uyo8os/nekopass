@@ -627,7 +627,7 @@ func (s *Server) nodeGroups(w http.ResponseWriter, r *http.Request) {
 	if !admin(w, r) {
 		return
 	}
-	rows, e := s.Pool.Query(r.Context(), `SELECT g.id,g.name,g.description,g.group_type,g.connection_address,g.enabled,g.sort_order,g.strategy,g.health_interval_seconds,g.health_failures,g.health_successes,COALESCE((SELECT jsonb_agg(jsonb_build_object('node_id',node_id,'role',role,'weight',weight) ORDER BY node_id) FROM node_group_members WHERE group_id=g.id),'[]') AS members,COALESCE((SELECT array_agg(node_id ORDER BY node_id) FROM node_group_members WHERE group_id=g.id),'{}') AS node_ids,(SELECT count(*) FROM plan_node_groups WHERE group_id=g.id) AS plan_count FROM node_groups g ORDER BY g.sort_order,g.id`)
+	rows, e := s.Pool.Query(r.Context(), `SELECT g.id,g.name,g.description,g.assist_pause,g.group_type,g.connection_address,g.enabled,g.sort_order,g.strategy,g.health_interval_seconds,g.health_failures,g.health_successes,COALESCE((SELECT jsonb_agg(jsonb_build_object('node_id',node_id,'role',role,'weight',weight) ORDER BY node_id) FROM node_group_members WHERE group_id=g.id),'[]') AS members,COALESCE((SELECT array_agg(node_id ORDER BY node_id) FROM node_group_members WHERE group_id=g.id),'{}') AS node_ids,(SELECT count(*) FROM plan_node_groups WHERE group_id=g.id) AS plan_count FROM node_groups g ORDER BY g.sort_order,g.id`)
 	s.sendRows(w, rows, e)
 }
 func (s *Server) saveNodeGroup(w http.ResponseWriter, r *http.Request) {
@@ -683,6 +683,16 @@ func (s *Server) saveNodeGroup(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "节点组类型或连接地址无效：入口组须填写不含端口或协议的域名或 IP")
 		return
 	}
+	if v.AssistPause != nil && v.AssistPause.Enabled {
+		if v.GroupType != "ingress" {
+			fail(w, 400, "只有入口组可以启用辅助暂停")
+			return
+		}
+		if err := v.AssistPause.validate(); err != nil {
+			fail(w, 400, err.Error())
+			return
+		}
+	}
 	if id != 0 && v.GroupType != oldType {
 		var inUse bool
 		e = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM rules WHERE ($2='egress' AND ingress_group_id=$1) OR ($2='ingress' AND egress_group_id=$1))`, id, v.GroupType).Scan(&inUse)
@@ -707,7 +717,7 @@ func (s *Server) saveNodeGroup(w http.ResponseWriter, r *http.Request) {
 		s.dbError(w, e)
 		return
 	}
-	tag, e := tx.Exec(ctx, "UPDATE node_groups SET name=$2,description=$3,enabled=$4,sort_order=$5,strategy=$6,health_interval_seconds=$7,health_failures=$8,health_successes=$9,group_type=$10,connection_address=$11 WHERE id=$1", id, v.Name, v.Description, v.Enabled, v.SortOrder, v.Strategy, v.HealthIntervalSeconds, v.HealthFailures, v.HealthSuccesses, v.GroupType, address)
+	tag, e := tx.Exec(ctx, "UPDATE node_groups SET name=$2,description=$3,enabled=$4,sort_order=$5,strategy=$6,health_interval_seconds=$7,health_failures=$8,health_successes=$9,group_type=$10,connection_address=$11,assist_pause=CASE WHEN $10='ingress' THEN COALESCE($12::jsonb,assist_pause) ELSE '{\"enabled\":false}'::jsonb END WHERE id=$1", id, v.Name, v.Description, v.Enabled, v.SortOrder, v.Strategy, v.HealthIntervalSeconds, v.HealthFailures, v.HealthSuccesses, v.GroupType, address, v.AssistPause)
 	if e != nil {
 		s.dbError(w, e)
 		return

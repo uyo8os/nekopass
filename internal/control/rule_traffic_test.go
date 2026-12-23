@@ -101,7 +101,12 @@ func TestRuleTrafficUpgradeAndDiskReclamation(t *testing.T) {
 		}
 	}
 	// Restore the schema-47 tables in this isolated schema and seed both histories.
-	exec(`DROP VIEW rule_traffic_chart;
+	exec(`DROP TRIGGER init_ingress_pause ON node_group_members;
+ DROP TRIGGER reset_ingress_pause ON node_groups;
+ DROP FUNCTION reset_ingress_pause();
+ DROP TABLE ingress_pause_samples,ingress_pause_state;
+ ALTER TABLE node_groups DROP COLUMN assist_pause;
+ DROP VIEW rule_traffic_chart;
  CREATE OR REPLACE VIEW current_grants AS
  SELECT g.* FROM grants g JOIN users u ON u.id=g.user_id AND u.quota_epoch=g.quota_epoch
  UNION ALL SELECT g.* FROM deleted_node_grants g JOIN users u ON u.id=g.user_id AND u.quota_epoch=g.quota_epoch;

@@ -16,7 +16,11 @@ export type RuleEgressGroup={id:number;name:string;strategy:string;node_ids:numb
 export type RuleIngressMember={id:number;name:string;enabled:boolean;port_min:number;port_max:number;allow_direct:boolean;deny_udp_ingress_creation:boolean;ingress_multiplier?:string}
 export type RuleIngressGroup={id:number;name:string;node_ids:number[];members?:RuleIngressMember[]}
 export type RuleIngressNode={id:number;name:string;public_address:string;enabled:boolean;online:boolean;status?:string;sync_error:string;applied_revision:number;config_revision:number}
-export type NodeGroup = {group_type: 'ingress' | 'egress' | 'legacy'; connection_address: string; members?:NodeGroupMember[];health_interval_seconds?:number;health_failures?:number;health_successes?:number; id: number; name: string; description: string; enabled: boolean; sort_order: number; strategy: string; node_ids: number[]; plan_count: number }
+export type AssistPause = {
+ enabled:boolean; mode:'bandwidth'|'traffic'; window_minutes:number; bandwidth_mbps:number
+ high_percent:number; traffic_gb:number; pause_seconds:number
+}
+export type NodeGroup = {assist_pause?:AssistPause; group_type: 'ingress' | 'egress' | 'legacy'; connection_address: string; members?:NodeGroupMember[];health_interval_seconds?:number;health_failures?:number;health_successes?:number; id: number; name: string; description: string; enabled: boolean; sort_order: number; strategy: string; node_ids: number[]; plan_count: number }
 export type PlanInput = { purchase_limit: number; prices: Record<string,string|null>; name: string; description: string; enabled: boolean; speed_mbps: number; quota_bytes: number; max_rules: number; max_connections: number; ip_limit: number; rule_speed_mbps: number; rule_ip_limit: number; rule_connection_limit: number; duration_days: number; node_group_ids: number[] }
 export type Plan = Omit<PlanInput,'prices'> & {prices: Record<string,number>} & { id: number; user_count: number }
 export type Probe = { sampled_at?: number; cpu_percent?: number; memory_total?: number; memory_used?: number; disk_total?: number; disk_used?: number; rx_mbps?: number; tx_mbps?: number; tcp_connections?: number; udp_sockets?: number; load1?: number; load5?: number; load15?: number; cpu_ready?: boolean; memory_ready?: boolean; disk_ready?: boolean; network_ready?: boolean; connections_ready?: boolean; load_ready?: boolean; uptime_seconds?:number;uptime_ready?:boolean;disk_read_bytes_per_second?:number;disk_write_bytes_per_second?:number;disk_io_ready?:boolean;disk_device?:string }

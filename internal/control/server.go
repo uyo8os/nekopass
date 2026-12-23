@@ -249,6 +249,7 @@ func (s *Server) Handler(static http.Handler) http.Handler {
 	api.HandleFunc("PUT /api/v1/admin/nodes/{id}", s.saveNode)
 	api.HandleFunc("DELETE /api/v1/admin/nodes/{id}", s.deleteNode)
 	api.HandleFunc("GET /api/v1/admin/node-groups", s.nodeGroups)
+	api.HandleFunc("GET /api/v1/admin/node-groups/{id}/assist", s.nodeGroupAssist)
 	api.HandleFunc("POST /api/v1/admin/node-groups", s.saveNodeGroup)
 	api.HandleFunc("PUT /api/v1/admin/node-groups/order", s.orderNodeGroups)
 	api.HandleFunc("PUT /api/v1/admin/node-groups/{id}", s.saveNodeGroup)

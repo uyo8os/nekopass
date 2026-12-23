@@ -16,18 +16,19 @@ type nodeGroupMember struct {
 	Weight int    `json:"weight"`
 }
 type nodeGroupInput struct {
-	Name                  string            `json:"name"`
-	GroupType             string            `json:"group_type"`
-	ConnectionAddress     *string           `json:"connection_address"`
-	Description           string            `json:"description"`
-	Enabled               bool              `json:"enabled"`
-	SortOrder             int               `json:"sort_order"`
-	NodeIDs               []int64           `json:"node_ids"`
-	Members               []nodeGroupMember `json:"members"`
-	Strategy              string            `json:"strategy"`
-	HealthIntervalSeconds int               `json:"health_interval_seconds"`
-	HealthFailures        int               `json:"health_failures"`
-	HealthSuccesses       int               `json:"health_successes"`
+	AssistPause           *assistPauseConfig `json:"assist_pause,omitempty"`
+	Name                  string             `json:"name"`
+	GroupType             string             `json:"group_type"`
+	ConnectionAddress     *string            `json:"connection_address"`
+	Description           string             `json:"description"`
+	Enabled               bool               `json:"enabled"`
+	SortOrder             int                `json:"sort_order"`
+	NodeIDs               []int64            `json:"node_ids"`
+	Members               []nodeGroupMember  `json:"members"`
+	Strategy              string             `json:"strategy"`
+	HealthIntervalSeconds int                `json:"health_interval_seconds"`
+	HealthFailures        int                `json:"health_failures"`
+	HealthSuccesses       int                `json:"health_successes"`
 }
 
 func (v *nodeGroupInput) normalize() error {

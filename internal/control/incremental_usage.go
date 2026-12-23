@@ -140,7 +140,12 @@ func (s *StreamServer) recordTraffic(ctx context.Context, hash string, batch *pb
  ON CONFLICT(node_id,rule_id) DO UPDATE SET traffic=rule_usage.traffic+excluded.traffic`, node, routes, counts); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(ctx, `INSERT INTO rule_traffic_minute(bucket_at,node_id,rule_id,user_id,traffic_bytes)
+	if _, err = tx.Exec(ctx, `WITH samples AS (
+ SELECT r.ingress_group_id AS group_id,least(d.occurred,floor(extract(epoch FROM now()))::bigint) AS second_at,d.bytes
+ FROM unnest($2::bigint[],$3::bigint[],$4::bigint[]) d(route,occurred,bytes)
+ JOIN billing_routes r ON r.id=d.route WHERE r.ingress_group_id<>0
+ ),`+recordPauseSamplesSQL+`
+ INSERT INTO rule_traffic_minute(bucket_at,node_id,rule_id,user_id,traffic_bytes)
  SELECT date_trunc('minute',to_timestamp(d.occurred),'UTC'),$1,r.rule_id,r.user_id,sum(d.bytes)::bigint
  FROM unnest($2::bigint[],$3::bigint[],$4::bigint[]) d(route,occurred,bytes)
  JOIN billing_routes r ON r.id=d.route
@@ -220,15 +225,18 @@ func appendBillingRoutes(ctx context.Context, tx pgx.Tx, node int64, rules []*pb
 	if len(refs) == 0 {
 		return nil
 	}
-	const input = "unnest($2::bigint[],$3::bigint[],$4::bigint[],$5::bigint[]) d(rule_id,user_id,egress_id,rate)"
-	if _, err := tx.Exec(ctx, `INSERT INTO billing_routes(node_id,rule_id,user_id,egress_id,rate)
- SELECT $1,d.rule_id,d.user_id,d.egress_id,d.rate FROM `+input+`
- WHERE NOT EXISTS(SELECT 1 FROM billing_routes b WHERE (b.node_id,b.rule_id,b.egress_id,b.rate)=($1,d.rule_id,d.egress_id,d.rate))
+	const input = `(SELECT x.*,coalesce(r.ingress_group_id,0) AS group_id
+ FROM unnest($2::bigint[],$3::bigint[],$4::bigint[],$5::bigint[]) x(rule_id,user_id,egress_id,rate)
+ LEFT JOIN rules r ON r.id=x.rule_id) d`
+	const match = "(b.node_id,b.rule_id,b.egress_id,b.rate,b.ingress_group_id)=($1,d.rule_id,d.egress_id,d.rate,d.group_id)"
+	if _, err := tx.Exec(ctx, `INSERT INTO billing_routes(node_id,rule_id,user_id,egress_id,rate,ingress_group_id)
+ SELECT $1,d.rule_id,d.user_id,d.egress_id,d.rate,d.group_id FROM `+input+`
+ WHERE NOT EXISTS(SELECT 1 FROM billing_routes b WHERE `+match+`)
  ON CONFLICT DO NOTHING`, node, ruleIDs, userIDs, exits, rates); err != nil {
 		return err
 	}
 	rows, err := tx.Query(ctx, `SELECT b.id,b.rule_id,b.egress_id,b.rate FROM `+input+`
- JOIN billing_routes b ON (b.node_id,b.rule_id,b.egress_id,b.rate)=($1,d.rule_id,d.egress_id,d.rate)`, node, ruleIDs, userIDs, exits, rates)
+ JOIN billing_routes b ON `+match, node, ruleIDs, userIDs, exits, rates)
 	if err != nil {
 		return err
 	}
