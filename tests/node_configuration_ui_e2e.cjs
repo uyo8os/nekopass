@@ -17,6 +17,7 @@ const server=http.createServer((req,res)=>{
   const page=await browser.newPage({viewport:{width:1440,height:1050}});page.on('pageerror',e=>errors.push(e.message));
   await page.route('**/api/v1/**',async route=>{
    const request=route.request(),url=new URL(request.url()),endpoint=url.pathname;
+   if(request.method()==='POST'&&endpoint==='/api/v1/admin/nodes'&&request.postDataJSON().name==='重复名称')return route.fulfill({status:409,json:{error:'节点名称已存在'}});
    if(request.method()!=='GET'){writes.push({endpoint,body:request.postDataJSON()});if(endpoint==='/api/v1/admin/nodes/6')saved={...saved,...request.postDataJSON()};return route.fulfill({json:{id:endpoint.endsWith('/6')?6:8,token:'fixture-key'}})}
    if(endpoint.endsWith('/me'))return route.fulfill({json:{id:1,username:'fixture',is_admin:true}});
    if(endpoint==='/api/v1/admin/nodes')return route.fulfill({json:[saved]});
@@ -136,20 +137,26 @@ const server=http.createServer((req,res)=>{
   await select(security,'安全性','不加密');assert.equal(await security.getByTestId('tls-padding-enabled').isVisible(),false);await select(security,'安全性','TLS');assert.equal(await padding(security).inputValue(),policy);await closeSecurity(security);
   await transport('h2');security=await openSecurity();await input(security,'连接 SNI（可选）').fill('final.example.test');await closeSecurity(security);
   assert.equal(await input(parent,'公网隧道端口').inputValue(),'32443');assert.equal(writes.length,0,'both child dialogs must only update the parent draft');
-  await parent.getByRole('button',{name:'保存并下发',exact:true}).click();await page.getByText('节点配置已保存，密钥可在下方复制',{exact:true}).waitFor();
+  await parent.getByRole('button',{name:'保存并下发',exact:true}).click();await page.getByText('节点配置已保存',{exact:true}).waitFor();
+  await parent.waitFor({state:'hidden'});
   assert.equal(writes.length,1);assert.equal(writes[0].endpoint,'/api/v1/admin/nodes/6');
   const body=writes[0].body;assert.equal(body.name,'已编辑但未保存');assert.equal(body.ingress_enabled,false);assert.equal(body.tunnel_exit_enabled,false);assert.equal(body.tunnel_security,'tls');assert.equal(body.tunnel_transport,'h2');
   assert.equal(body.client_tcp_brutal_enabled,true);assert.equal(body.bandwidth_up_mbps,200);assert.equal(body.bandwidth_down_mbps,1000);assert.equal(body.brutal_enabled,true);
   assert.equal(body.deny_udp_ingress_creation,true);assert.equal(body.tls_inbound_only,true);
   assert.equal(body.ingress_multiplier,'0');assert.equal(body.egress_multiplier,'1.2345');
   assert.equal(body.tls.client_sni,'final.example.test');assert.equal(body.tls.path,'/custom/stream');assert.equal(body.tls.host,'stream.example.test');assert.equal(body.tls.pool_size,3);assert.equal(body.tls.public_port,32443);assert.equal(body.tls.dns_credentials.api_token,'fixture');assert.equal(body.tls.fallback_url,'https://fallback.example.test');assert.equal(body.tls.padding_enabled,true);assert.deepEqual(body.mux,{enabled:true,max_connections:3,max_streams:48,idle_timeout_seconds:60});assert.deepEqual(body.tls.padding_scheme,policy.split('\n'));
-  await parent.getByRole('button',{name:'关闭',exact:true}).click();
+  await page.getByRole('row').filter({hasText:body.name}).waitFor();
   await page.getByRole('button',{name:'添加节点',exact:true}).click();parent=page.getByRole('dialog',{name:'添加节点',exact:true});
   assert.equal(await input(parent,'入口流量倍率').inputValue(),'1');assert.equal(await input(parent,'出口流量倍率').inputValue(),'0');
   assert.equal(await parent.getByTestId('deny-udp-ingress-creation').getByRole('checkbox').isChecked(),false);
   assert.equal(await parent.getByTestId('client-tcp-brutal-enabled').getByRole('switch').getAttribute('aria-checked'),'false');
-  await input(parent,'节点名称').fill('新建配置测试');await transport('h2');assert.equal(writes.length,1);assert.equal(await parent.getByTestId('node-security-summary').innerText(),'不加密');
-  await parent.getByRole('button',{name:'保存并下发',exact:true}).click();await page.getByText('节点已创建，密钥已填入下方',{exact:true}).waitFor();
+  await input(parent,'节点名称').fill('重复名称');await transport('h2');assert.equal(writes.length,1);assert.equal(await parent.getByTestId('node-security-summary').innerText(),'不加密');
+  await parent.getByRole('button',{name:'保存并下发',exact:true}).click();await page.getByText('节点名称已存在',{exact:true}).waitFor();
+  assert.equal(await input(parent,'节点名称').inputValue(),'重复名称');
+  assert.equal(await parent.getByTestId('node-transport-summary').innerText(),'h2');
+  await input(parent,'节点名称').fill('新建配置测试');
+  await parent.getByRole('button',{name:'保存并下发',exact:true}).click();await page.getByText('节点已创建，可在「编辑」中复制密钥',{exact:true}).waitFor();
+  await page.getByRole('dialog',{name:/^(添加|编辑)节点$/}).waitFor({state:'hidden'});
   assert.equal(writes.length,2);assert.equal(writes[1].endpoint,'/api/v1/admin/nodes');assert.equal(writes[1].body.tunnel_transport,'h2');assert.equal(writes[1].body.tunnel_security,'none');assert.equal(writes[1].body.tls.path,'/custom/stream');assert.equal(writes[1].body.tunnel_listen_port,0);
   assert.deepEqual(errors,[]);console.log('PASS independent transport/security dialogs, cancel/preserve, scoped settings, DNS validation, atomic edit and create');
  }finally{await browser.close();await new Promise(resolve=>server.close(resolve))}

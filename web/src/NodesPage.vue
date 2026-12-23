@@ -96,8 +96,9 @@ async function act(f: () => Promise<void>) { busy.value = true; try { await f();
 async function saveNode() { await act(async()=>{
  nodeForm.network_interfaces=interfaces.value.split(/[,\s]+/).filter(Boolean)
  const creating=!editID.value
- const data=await api<{id:number;token:string;random?:{cipher:string;key:string}}>(creating?'admin/nodes':`admin/nodes/${editID.value}`,creating?'POST':'PUT',nodeForm)
- editID.value=data.id;nodeForm.token=data.token;if(data.random)nodeForm.random={...data.random};ElMessage.success(creating?'节点已创建，密钥已填入下方':'节点配置已保存，密钥可在下方复制')
+ await api(creating?'admin/nodes':`admin/nodes/${editID.value}`,creating?'POST':'PUT',nodeForm)
+ nodeDialog.value=false
+ ElMessage.success(creating?'节点已创建，可在「编辑」中复制密钥':'节点配置已保存')
 }) }
 
 async function saveGroup() { if (!groupForm.group_type) { ElMessage.warning('请选择节点组类型'); return } if (groupForm.group_type === 'ingress' && !groupForm.connection_address.trim()) { ElMessage.warning('请填写入口组连接地址'); return } await act(async () => { await api(`admin/node-groups${groupID.value ? '/' + groupID.value : ''}`, groupID.value ? 'PUT' : 'POST', groupForm); groupDialog.value = false; ElMessage.success('节点组已保存') }) }
