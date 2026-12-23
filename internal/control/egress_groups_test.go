@@ -132,10 +132,10 @@ func TestEgressGroupAuthorizationDistributionAndBatch(t *testing.T) {
 	if len(exchange(exits[0], 24).EgressRules) != 0 {
 		t.Fatal("revoked exit grant still delivered")
 	}
-	if _, err := f.p.Exec(ctx, "UPDATE nodes SET enabled=false,last_seen=NULL WHERE id=$1", exits[0]); err != nil {
+	if _, err := f.p.Exec(ctx, "UPDATE nodes SET last_seen=NULL WHERE id=$1", exits[0]); err != nil {
 		t.Fatal(err)
 	}
-	w = f.request(f.admin, fmt.Sprintf("admin/nodes/%d?force=true", exits[0]), "DELETE", nil)
+	w = f.request(f.admin, fmt.Sprintf("admin/nodes/%d?cascade=true", exits[0]), "DELETE", nil)
 	if w.Code != 200 {
 		t.Fatalf("delete egress group member: %d %s", w.Code, w.Body.String())
 	}

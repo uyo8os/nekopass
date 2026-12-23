@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -22,6 +23,8 @@ func TestDeleteOfflineDisabledNodeDoesNotWaitForAgent(t *testing.T) {
 	path := fmt.Sprintf("admin/nodes/%d", node)
 	securityStatus(t, f.request(f.user, path, "DELETE", nil), 403)
 	securityStatus(t, f.request(f.user, path+"?force=true", "DELETE", nil), 403)
+	securityStatus(t, f.request(f.user, path+"?cascade=true", "DELETE", nil), 403)
+	securityStatus(t, f.request(f.admin, path+"?cascade=yes", "DELETE", nil), 400)
 	securityStatus(t, f.request(f.admin, path+"?force=yes", "DELETE", nil), 400)
 	securityStatus(t, f.request(f.admin, path, "DELETE", nil), 200)
 	securityStatus(t, f.request(f.admin, path, "DELETE", nil), 404)
@@ -58,6 +61,51 @@ func TestDeleteOnlineNodeRequiresDisableAndAcknowledgement(t *testing.T) {
 	securityStatus(t, f.request(f.admin, path, "DELETE", nil), 200)
 }
 
+func TestCascadeDeleteOnlineNodeWaitsForStop(t *testing.T) {
+	f := newSecurityFixture(t)
+	ctx := context.Background()
+	var node int64
+	if err := f.p.QueryRow(ctx, `INSERT INTO nodes(name,token_hash,last_seen,applied_revision,config_revision)
+ VALUES($1,$2,now(),1,1) RETURNING id`, Secret(), Hash(Secret())).Scan(&node); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		f.p.Exec(ctx, "DELETE FROM rules WHERE node_id=$1", node)
+		f.p.Exec(ctx, "DELETE FROM rule_usage WHERE node_id=$1", node)
+		f.p.Exec(ctx, "DELETE FROM deleted_node_rule_usage WHERE node_id=$1", node)
+		f.p.Exec(ctx, "DELETE FROM deleted_nodes WHERE id=$1", node)
+		f.p.Exec(ctx, "DELETE FROM nodes WHERE id=$1", node)
+	})
+	if _, err := f.p.Exec(ctx, "INSERT INTO rules(user_id,node_id,listen_port,target_host,target_port) VALUES($1,$2,23100,'127.0.0.1',80)", f.user, node); err != nil {
+		t.Fatal(err)
+	}
+	path := fmt.Sprintf("admin/nodes/%d?cascade=true", node)
+	result := make(chan int, 1)
+	go func() { result <- f.request(f.admin, path, "DELETE", nil).Code }()
+	// Simulate the next report only after the disable is visible. The rule
+	// must still exist while the control plane waits for the acknowledgement.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		tag, err := f.p.Exec(ctx, `UPDATE nodes SET applied_revision=config_revision
+ WHERE id=$1 AND NOT enabled AND config_revision>applied_revision
+ AND EXISTS(SELECT 1 FROM rules WHERE node_id=$1)`, node)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tag.RowsAffected() == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("disable not published before deletion")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if status := <-result; status != 200 {
+		t.Fatalf("delete after acknowledgement: %d", status)
+	}
+	securityStatus(t, f.request(f.admin, path, "DELETE", nil), 404)
+}
+
 func TestDeleteNodeReferencedAsExitExplainsRuleDependency(t *testing.T) {
 	f := newSecurityFixture(t)
 	ctx := context.Background()
@@ -69,6 +117,7 @@ func TestDeleteNodeReferencedAsExitExplainsRuleDependency(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		f.p.Exec(ctx, "DELETE FROM rules WHERE node_id=$1", entry)
+		f.p.Exec(ctx, "DELETE FROM rule_usage WHERE node_id=$1", entry)
 		f.p.Exec(ctx, "DELETE FROM nodes WHERE id=ANY($1)", []int64{entry, exit})
 	})
 	if _, err := f.p.Exec(ctx, "INSERT INTO node_tunnel_links(ingress_node_id,egress_node_id,token) VALUES($1,$2,$3)", entry, exit, Secret()); err != nil {
@@ -83,6 +132,11 @@ func TestDeleteNodeReferencedAsExitExplainsRuleDependency(t *testing.T) {
 		t.Fatal("missing exit rule dependency explanation")
 	}
 	securityStatus(t, f.request(f.admin, fmt.Sprintf("admin/nodes/%d?force=true", exit), "DELETE", nil), 409)
+	securityStatus(t, f.request(f.admin, fmt.Sprintf("admin/nodes/%d?cascade=true", exit), "DELETE", nil), 200)
+	var retained bool
+	if err := f.p.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM nodes WHERE id=$1) AND NOT EXISTS(SELECT 1 FROM rules WHERE node_id=$1)", entry).Scan(&retained); err != nil || !retained {
+		t.Fatal("deleting a direct exit must delete its rule but keep the ingress", err)
+	}
 }
 
 func TestDeleteNodeKeepsIngressGroupRule(t *testing.T) {
@@ -96,10 +150,10 @@ func TestDeleteNodeKeepsIngressGroupRule(t *testing.T) {
 	}
 	group := testAuthorize(t, f.p, f.user, removed)
 	t.Cleanup(func() {
-		f.p.Exec(ctx, "DELETE FROM rules WHERE ingress_group_id=$1", group)
+		f.p.Exec(ctx, "DELETE FROM rules WHERE ingress_group_id=$1 OR node_id IN ($2,$3)", group, removed, remaining)
 		f.p.Exec(ctx, "DELETE FROM rule_usage WHERE node_id IN ($1,$2)", removed, remaining)
-		f.p.Exec(ctx, "DELETE FROM deleted_node_rule_usage WHERE node_id=$1", removed)
-		f.p.Exec(ctx, "DELETE FROM deleted_nodes WHERE id=$1", removed)
+		f.p.Exec(ctx, "DELETE FROM deleted_node_rule_usage WHERE node_id IN ($1,$2)", removed, remaining)
+		f.p.Exec(ctx, "DELETE FROM deleted_nodes WHERE id IN ($1,$2)", removed, remaining)
 		f.p.Exec(ctx, "DELETE FROM nodes WHERE id IN ($1,$2)", removed, remaining)
 	})
 	if _, err := f.p.Exec(ctx, "INSERT INTO node_group_members(group_id,node_id) VALUES($1,$2)", group, remaining); err != nil {
@@ -140,7 +194,14 @@ func TestDeleteNodeKeepsIngressGroupRule(t *testing.T) {
 	if _, err := f.p.Exec(ctx, "UPDATE nodes SET ingress_enabled=true WHERE id=$1", remaining); err != nil {
 		t.Fatal(err)
 	}
-	securityStatus(t, f.request(f.admin, path+"?force=true", "DELETE", nil), 200)
+	if _, err := f.p.Exec(ctx, "UPDATE nodes SET enabled=true WHERE id=$1", removed); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.p.Exec(ctx, `INSERT INTO rules(user_id,node_id,listen_port,target_host,target_port)
+ VALUES($1,$2,24001,'127.0.0.1',80),($1,$3,24002,'127.0.0.1',80)`, f.user, removed, remaining); err != nil {
+		t.Fatal(err)
+	}
+	securityStatus(t, f.request(f.admin, path+"?cascade=true", "DELETE", nil), 200)
 	securityStatus(t, f.request(f.admin, path+"?force=true", "DELETE", nil), 404)
 
 	var anchor, ingressGroup, archivedTraffic int64
@@ -163,6 +224,15 @@ func TestDeleteNodeKeepsIngressGroupRule(t *testing.T) {
 	if archivedTraffic != traffic {
 		t.Fatalf("archived traffic = %d, want %d", archivedTraffic, traffic)
 	}
+	var ports []int32
+	if err := f.p.QueryRow(ctx, "SELECT array_agg(listen_port ORDER BY listen_port) FROM rules WHERE user_id=$1", f.user).Scan(&ports); err != nil || len(ports) != 2 || ports[0] != port || ports[1] != 24002 {
+		t.Fatalf("expected group and unrelated rules only, got %v: %v", ports, err)
+	}
+	securityStatus(t, f.request(f.admin, fmt.Sprintf("admin/nodes/%d?cascade=true", remaining), "DELETE", nil), 200)
+	var anyRule bool
+	if err := f.p.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM rules WHERE user_id=$1)", f.user).Scan(&anyRule); err != nil || anyRule {
+		t.Fatal("last ingress deletion left rules behind", err)
+	}
 }
 
 func TestForceDeleteNodeArchivesUsageWithoutRefundingQuota(t *testing.T) {
@@ -180,7 +250,7 @@ func TestForceDeleteNodeArchivesUsageWithoutRefundingQuota(t *testing.T) {
 		for _, table := range []string{"grants", "rule_usage", "deleted_node_grants", "deleted_node_rule_usage"} {
 			f.p.Exec(ctx, "DELETE FROM "+table+" WHERE node_id=ANY($1)", []int64{oldNode, liveNode})
 		}
-		f.p.Exec(ctx, "DELETE FROM rules WHERE node_id=$1", liveNode)
+		f.p.Exec(ctx, "DELETE FROM rules WHERE node_id IN ($1,$2)", oldNode, liveNode)
 		f.p.Exec(ctx, "DELETE FROM deleted_nodes WHERE id=$1", oldNode)
 		f.p.Exec(ctx, "DELETE FROM nodes WHERE id=ANY($1) OR name=$2", []int64{oldNode, liveNode}, nodeName)
 	})
@@ -238,7 +308,13 @@ func TestForceDeleteNodeArchivesUsageWithoutRefundingQuota(t *testing.T) {
 	if _, err := f.p.Exec(ctx, "INSERT INTO "+blocker+" VALUES($1)", oldNode); err != nil {
 		t.Fatal(err)
 	}
-	securityStatus(t, f.request(f.admin, path+"?force=true", "DELETE", nil), 409)
+	if _, err := f.p.Exec(ctx, "INSERT INTO rules(user_id,node_id,listen_port,target_host,target_port) VALUES($1,$2,24123,'127.0.0.1',80)", f.user, oldNode); err != nil {
+		t.Fatal(err)
+	}
+	securityStatus(t, f.request(f.admin, path+"?cascade=true", "DELETE", nil), 409)
+	if err := f.p.QueryRow(ctx, "SELECT count(*) FROM rules WHERE node_id=$1", oldNode).Scan(&count); err != nil || count != 1 {
+		t.Fatal("failed deletion lost the direct rule", err)
+	}
 	if after := totals(); after != before {
 		t.Fatal("failed deletion changed accounting", before, after)
 	}
@@ -246,6 +322,9 @@ func TestForceDeleteNodeArchivesUsageWithoutRefundingQuota(t *testing.T) {
 		t.Fatal("failed deletion left a partial archive", err)
 	}
 	if _, err := f.p.Exec(ctx, "DROP TABLE "+blocker); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.p.Exec(ctx, "DELETE FROM rules WHERE node_id=$1", oldNode); err != nil {
 		t.Fatal(err)
 	}
 	start, result := make(chan struct{}), make(chan int, 2)

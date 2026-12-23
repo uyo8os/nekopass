@@ -3,7 +3,7 @@ import { copyText } from './clipboard'
 import { ref, reactive, watch,computed,onMounted } from 'vue'
 import {consumeCreateIntent} from './page'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { api, APIError, type Node, type NodeInput, type NodeGroup,type NodeGroupMember } from './api'
+import { api, type Node, type NodeInput, type NodeGroup,type NodeGroupMember } from './api'
 import Icon from './Icon.vue'
 import LimitInput from './LimitInput.vue'
 import NodeProtocolsDialog from './NodeProtocolsDialog.vue'
@@ -103,18 +103,23 @@ async function saveNode() { await act(async()=>{
 
 async function saveGroup() { if (!groupForm.group_type) { ElMessage.warning('请选择节点组类型'); return } if (groupForm.group_type === 'ingress' && !groupForm.connection_address.trim()) { ElMessage.warning('请填写入口组连接地址'); return } await act(async () => { await api(`admin/node-groups${groupID.value ? '/' + groupID.value : ''}`, groupID.value ? 'PUT' : 'POST', groupForm); groupDialog.value = false; ElMessage.success('节点组已保存') }) }
 async function remove(kind: 'nodes' | 'node-groups', id: number) {
+ if(busy.value)return
+ const isNode=kind==='nodes'
+ const name=props.nodes.find(n=>n.id===id)?.name || String(id)
+ const message=isNode
+  ? `确认停用并删除节点「${name}」？直接指定该节点为入口或出口的规则，以及失去最后一个入口的组规则将一并删除。入口组还有其他入口时，使用该组的规则会保留。历史用量保留，未归还的额度不会返还。`
+  : '删除节点组？正在被套餐使用的组无法删除。'
  try {
-  await ElMessageBox.confirm(kind==='nodes'?'删除节点？请先停用节点。入口组还有其他入口时，使用该组的转发规则会保留。':'删除节点组？正在被套餐使用的组无法删除。','确认删除',{confirmButtonText:'删除',cancelButtonText:'取消'})
+  await ElMessageBox.confirm(message,'确认删除',{type:'warning',confirmButtonText:'删除',cancelButtonText:'取消'})
   busy.value=true
-  try{await api(`admin/${kind}/${id}`,'DELETE',{})}
-  catch(e){
-   if(kind!=='nodes'||!(e instanceof APIError)||e.code!=='node_delete_confirmation_required')throw e
-   busy.value=false
-   await ElMessageBox.confirm('此节点有历史用量或额度授权。强制删除后，节点及密钥将被移除，历史账本仍保留；已下发但未归还的额度不会因删除返还。是否继续？','强制删除节点',{type:'warning',confirmButtonText:'确认强制删除',cancelButtonText:'取消'})
-   busy.value=true
-   await api(`admin/nodes/${id}?force=true`,'DELETE',{})
+  const progress=isNode ? ElMessage({message:'正在停用并删除节点，请稍候…',duration:0}) : null
+  try {
+   await api(`admin/${kind}/${id}${isNode?'?cascade=true':''}`,'DELETE',{})
+   ElMessage.success(isNode?'节点已删除':'节点组已删除')
+  } finally {
+   progress?.close()
+   emit('refresh')
   }
-  emit('refresh');ElMessage.success(kind==='nodes'?'节点已删除':'节点组已删除')
  }catch(e){if(e instanceof Error)ElMessage.error(e.message)}finally{busy.value=false}
 }
 </script>

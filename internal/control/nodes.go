@@ -13,6 +13,7 @@ import (
 	"path"
 	"regexp"
 	"strings"
+	"time"
 )
 
 type NodeInput struct {
@@ -435,8 +436,19 @@ func (s *Server) deleteNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	force := forceValue == "true"
+	cascadeValue := r.URL.Query().Get("cascade")
+	if cascadeValue != "" && cascadeValue != "true" && cascadeValue != "false" {
+		fail(w, 400, "cascade 参数须为 true 或 false")
+		return
+	}
+	// Older clients use force only to confirm archival, never to delete rules.
+	cascade := cascadeValue == "true"
 	ctx := r.Context()
-	tx, e := s.ruleTx(ctx)
+	tx, e := s.beginNodeDeletion(ctx, id, cascade)
+	if errors.Is(e, context.DeadlineExceeded) {
+		fail(w, 409, "停用配置尚未同步。节点和规则已保留，请检查同步状态后重试")
+		return
+	}
 	if e != nil {
 		s.dbError(w, e)
 		return
@@ -462,14 +474,18 @@ func (s *Server) deleteNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if enabled {
-		fail(w, 409, "请先停用节点，再执行删除")
+		if cascade {
+			fail(w, 409, "节点已重新启用，已取消删除")
+		} else {
+			fail(w, 409, "请先停用节点，再执行删除")
+		}
 		return
 	}
-	if directlyReferenced {
+	if directlyReferenced && !cascade {
 		fail(w, 409, "此节点仍被转发规则用作入口或出口，请先迁移或删除相关规则")
 		return
 	}
-	if missingIngressReplacement {
+	if missingIngressReplacement && !cascade {
 		fail(w, 409, "规则所用的入口组没有其他入口节点，请先向该组添加入口节点")
 		return
 	}
@@ -477,7 +493,7 @@ func (s *Server) deleteNode(w http.ResponseWriter, r *http.Request) {
 		fail(w, 409, "节点仍在线，请等待停用配置同步后再删除")
 		return
 	}
-	if hasLedger && !force {
+	if hasLedger && !force && !cascade {
 		writeJSON(w, 409, map[string]any{"error": "此节点有历史用量或额度授权，请二次确认强制删除；已用流量和未归还额度会保留", "code": "node_delete_confirmation_required"})
 		return
 	}
@@ -489,6 +505,14 @@ func (s *Server) deleteNode(w http.ResponseWriter, r *http.Request) {
 	if e = reanchorIngressRules(ctx, tx, id); e != nil {
 		s.dbError(w, e)
 		return
+	}
+	if cascade {
+		// Group rules with another ingress now point to that member. Only
+		// direct references and groups without a replacement still point here.
+		if _, e = tx.Exec(ctx, "DELETE FROM rules WHERE node_id=$1 OR egress_node_id=$1", id); e != nil {
+			s.dbError(w, e)
+			return
+		}
 	}
 	if hasLedger {
 		if e = archiveNodeAccounting(ctx, tx, id, current(r).ID); e != nil {
@@ -505,6 +529,58 @@ func (s *Server) deleteNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+
+func (s *Server) beginNodeDeletion(ctx context.Context, id int64, cascade bool) (pgx.Tx, error) {
+	tx, err := s.ruleTx(ctx)
+	if err != nil || !cascade {
+		return tx, err
+	}
+	if _, err = tx.Exec(ctx, `UPDATE nodes SET enabled=false,
+ config_revision=(SELECT value+1 FROM revision WHERE id=1)
+ WHERE id=$1 AND enabled`, id); err != nil {
+		tx.Rollback(ctx)
+		return nil, err
+	}
+	var pending bool
+	if err = tx.QueryRow(ctx, nodeStopPendingSQL, id).Scan(&pending); err != nil {
+		tx.Rollback(ctx)
+		return nil, err
+	}
+	if !pending {
+		return tx, nil
+	}
+	// Publish the stop and release the locks so the Agent can acknowledge
+	// the revision and report its final usage. Recheck under lock afterwards.
+	if err = finishRules(ctx, tx); err != nil {
+		tx.Rollback(ctx)
+		return nil, err
+	}
+	if err = s.waitForNodeStop(ctx, id); err != nil {
+		return nil, err
+	}
+	return s.ruleTx(ctx)
+}
+
+const nodeStopPendingSQL = `SELECT EXISTS(SELECT 1 FROM nodes WHERE id=$1 AND NOT enabled
+ AND last_seen>now()-interval '12 seconds' AND applied_revision<config_revision)`
+
+func (s *Server) waitForNodeStop(ctx context.Context, id int64) error {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(300 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+			var pending bool
+			if err := s.Pool.QueryRow(ctx, nodeStopPendingSQL, id).Scan(&pending); err != nil || !pending {
+				return err
+			}
+		}
+	}
 }
 
 func archiveNodeAccounting(ctx context.Context, tx pgx.Tx, node, actor int64) error {
