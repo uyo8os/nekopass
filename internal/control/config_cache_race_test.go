@@ -70,7 +70,7 @@ func (r *configRaceRow) Scan(dest ...any) error {
 // that earlier read. It must never retain that mixed snapshot in the cache,
 // and the next exchange must observe the committed settings.
 func TestConfigCacheConcurrentACLChange(t *testing.T) {
-	p := testDB(t)
+	p := configCacheTestDB(t)
 	ctx := context.Background()
 	var originalSettings []byte
 	if err := p.QueryRow(ctx, "SELECT config FROM site_settings WHERE id=1").Scan(&originalSettings); err != nil {

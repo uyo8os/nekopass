@@ -5,15 +5,28 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	pb "github.com/nekopass/nekopass/internal/protocol"
 	"google.golang.org/protobuf/proto"
 )
+
+// Previous packages and the release workflow's race run share this test DB.
+// Compact their events before warming caches so background maintenance cannot
+// rotate the epoch halfway through an exchange that expects a stable version.
+func configCacheTestDB(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	p := testDB(t)
+	if _, err := p.Exec(t.Context(), "SELECT compact_static_config_events()"); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
 
 // A second, cold server is a reference implementation of a full configuration
 // build against the same database. Comparing it with a previously warmed
 // server exercises changes made outside that server, as in a panel cluster.
 func TestConfigCacheCrossServerDifferential(t *testing.T) {
-	p := testDB(t)
+	p := configCacheTestDB(t)
 	ctx := context.Background()
 	user, plan := testUser(t, p, -1, 10, false)
 	var ingress, exit int64
@@ -93,6 +106,15 @@ func TestConfigCacheCrossServerDifferential(t *testing.T) {
 	for i := range caches {
 		if caches[i].cached != oldSnapshots[i] {
 			t.Fatalf("unchanged config was rebuilt on server %d", i)
+		}
+	}
+	// A deliberate epoch rotation must rebuild both servers' snapshots even
+	// though the configuration itself has not changed.
+	exec("SELECT compact_static_config_events()")
+	check("compacted event history")
+	for i := range caches {
+		if caches[i].cached == oldSnapshots[i] {
+			t.Fatalf("server %d reused a snapshot from the previous epoch", i)
 		}
 	}
 	report.ProtocolVersion = pb.IncrementalUsageVersion - 2
