@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"io"
 	"net"
 )
@@ -9,8 +10,11 @@ import (
 // many bytes reached the destination, including when a partial write fails.
 type sendStreamChunk func(n int, write func(int) (int, error)) error
 
-func copyTunnelStream(dst, src net.Conn) error {
+func (l *forwardLimit) copyTunnelStream(ctx context.Context, dst, src net.Conn) error {
 	handled, err := spliceStream(dst, src, func(n int, write func(int) (int, error)) error {
+		if err := l.wait(ctx, n); err != nil {
+			return err
+		}
 		written, err := write(n)
 		if err == nil && written != n {
 			return io.ErrShortWrite
@@ -20,10 +24,7 @@ func copyTunnelStream(dst, src net.Conn) error {
 	if handled {
 		return err
 	}
-	holder := buffers.Get().(*[]byte)
-	defer buffers.Put(holder)
 	// The standard library may also splice a pair of TCP sockets, outside
 	// our pipe budget. Use buffered I/O after this path has declined.
-	_, err = io.CopyBuffer(struct{ io.Writer }{dst}, struct{ io.Reader }{src}, *holder)
-	return err
+	return l.copy(ctx, dst, src)
 }

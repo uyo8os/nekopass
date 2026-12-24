@@ -44,6 +44,7 @@ type Engine struct {
 
 	clientTCPBrutal    *clientTCPBrutal
 	brutalBudget       *brutal.Budget
+	bandwidth          forwardLimit
 	mu                 sync.Mutex
 	usage              usageQueue
 	replay             handshakereplay.Store
@@ -140,6 +141,7 @@ func (e *Engine) Apply(c *pb.ControlMessage) error {
 
 func (e *Engine) applyForwarding(c *pb.ControlMessage) error {
 	restartListeners := false
+	e.bandwidth.set(nodeForwardRate(c.Node.GetBandwidthUpBps(), c.Node.GetBandwidthDownBps()))
 	if c.Node != nil {
 		old := e.node.Load()
 		restartListeners = old != nil && (old.DialTimeoutSeconds != c.Node.DialTimeoutSeconds || old.IdleTimeoutSeconds != c.Node.IdleTimeoutSeconds || !slices.Equal(old.ProxyTrustedCidrs, c.Node.ProxyTrustedCidrs) || old.SecurityConfigured != c.Node.SecurityConfigured)
@@ -391,8 +393,8 @@ func (e *Engine) forwardPrepared(l *listener, client net.Conn, addresses proxyAd
 		}
 	}()
 	result := make(chan error, 2)
-	go func() { result <- copyData(ctx, target, client, a, traffic, l.runtime.limiter) }()
-	go func() { result <- copyData(ctx, client, target, a, traffic, l.runtime.limiter) }()
+	go func() { result <- e.bandwidth.copyData(ctx, target, client, a, traffic, l.runtime.limiter) }()
+	go func() { result <- e.bandwidth.copyData(ctx, client, target, a, traffic, l.runtime.limiter) }()
 	first := <-result
 	if first != nil {
 		cancel()
@@ -413,7 +415,7 @@ type trafficSink struct {
 	rate  int64
 }
 
-func copyData(ctx context.Context, dst, src net.Conn, a *Account, traffic trafficSink, limits ...*rate.Limiter) error {
+func (l *forwardLimit) copyData(ctx context.Context, dst, src net.Conn, a *Account, traffic trafficSink, limits ...*rate.Limiter) error {
 	activity, _ := ctx.Value(activityKey{}).(*atomic.Int64)
 	send := func(n int, write func(int) (int, error)) error {
 		if !a.billingAllowed(traffic.rate) {
@@ -431,6 +433,9 @@ func copyData(ctx context.Context, dst, src net.Conn, a *Account, traffic traffi
 					return err
 				}
 			}
+		}
+		if err := l.wait(ctx, n); err != nil {
+			return err
 		}
 		if !a.billingAllowed(traffic.rate) {
 			return ErrQuota

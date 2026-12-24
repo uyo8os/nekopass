@@ -668,14 +668,14 @@ func (e *Engine) handleMuxStream(parent context.Context, conn net.Conn, ingress 
 	}()
 	finished := make(chan error, 2)
 	go func() {
-		_, err := io.Copy(target, conn)
+		err := e.bandwidth.copy(ctx, target, conn)
 		if half, ok := target.(interface{ CloseWrite() error }); ok {
 			half.CloseWrite()
 		}
 		finished <- err
 	}()
 	go func() {
-		_, err := io.Copy(conn, target)
+		err := e.bandwidth.copy(ctx, conn, target)
 		if half, ok := conn.(interface{ CloseWrite() error }); ok {
 			half.CloseWrite()
 		}
@@ -689,6 +689,7 @@ func (e *Engine) handleMuxStream(parent context.Context, conn net.Conn, ingress 
 		<-finished
 	case err := <-finished:
 		if err != nil {
+			cancel()
 			conn.Close()
 			target.Close()
 		} else {

@@ -118,7 +118,7 @@ func TestSpliceSettlesPartialWriteAndDiscardsPipe(t *testing.T) {
 
 func TestSpliceReportsPayloadInBothDirections(t *testing.T) {
 	account := testAccount(0)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 	ctx = context.WithValue(ctx, activityKey{}, &atomic.Int64{})
 	var usage usageQueue
@@ -137,9 +137,12 @@ func TestSpliceReportsPayloadInBothDirections(t *testing.T) {
 		directions = append(directions, direction{input, output, reader})
 	}
 	errs := make(chan error, len(directions))
+	var bandwidth forwardLimit
+	bandwidth.set(256 << 10)
+	start := time.Now()
 	for _, d := range directions {
 		go func() {
-			err := copyData(ctx, d.output, d.input, account, trafficSink{queue: &usage, route: 1, rate: 10000})
+			err := bandwidth.copyData(ctx, d.output, d.input, account, trafficSink{queue: &usage, route: 1, rate: 10000})
 			d.output.Close()
 			errs <- err
 		}()
@@ -158,5 +161,8 @@ func TestSpliceReportsPayloadInBothDirections(t *testing.T) {
 	}
 	if total != 2*BufferSize || fixtureRouteBytes(&usage, 1, false) != int64(total) {
 		t.Fatal("splice payload accounting", total)
+	}
+	if time.Since(start) < 210*time.Millisecond {
+		t.Fatal("splice bypassed shared bandwidth limit")
 	}
 }

@@ -3,19 +3,24 @@ import {computed,toRefs,watch} from 'vue'
 import type {NodeProtocolsInput} from './node-protocol'
 const props=defineProps<{form:NodeProtocolsInput;nodes:{id:number;name:string;ingress_enabled:boolean}[];nodeID:number}>()
 const {form:nodeForm,nodes,nodeID}=toRefs(props)
+const forwardingLimit = computed(() => {
+ const {bandwidth_up_mbps:up = 0, bandwidth_down_mbps:down = 0} = nodeForm.value
+ return up && down ? Math.min(up,down) : up || down || 0
+})
 defineEmits<{'edit-transport':[];'edit-security':[]}>()
 const transportName=computed(()=>({raw_tcp:'raw(tcp)',h2:'h2',h3:'HTTP/3',raw_udp:'raw(udp)'}[nodeForm.value.tunnel_transport]||nodeForm.value.tunnel_transport))
 watch(()=>nodeForm.value.tunnel_transport,transport=>{if(transport==='h3'){nodeForm.value.tunnel_security='tls';nodeForm.value.tls.fingerprint='off'};if(transport==='raw_udp')nodeForm.value.tls.fingerprint='off'},{immediate:true})
 </script>
 <template>
  <div data-testid="node-connection-fields">
-  <div class="form-section-title">节点带宽</div>
+  <div class="form-section-title">节点带宽（全局限速）</div>
   <div class="form-grid">
    <el-form-item label="上行带宽"><el-input-number v-model="nodeForm.bandwidth_up_mbps" :min="0" :max="1000000" :precision="0" data-testid="bandwidth-up"/><span class="field-tip">Mbps · 节点向外发送</span></el-form-item>
    <el-form-item label="下行带宽"><el-input-number v-model="nodeForm.bandwidth_down_mbps" :min="0" :max="1000000" :precision="0" data-testid="bandwidth-down"/><span class="field-tip">Mbps · 节点接收</span></el-form-item>
   </div>
-  <p class="field-tip">请填写准确的带宽数值，填写高于实际带宽的数值会导致大幅丢包和延迟</p>
-  <p class="field-tip">启用 Brutal 的线路需在入口、出口均填写上下行带宽；0 表示未填写。</p>
+  <p class="field-tip" data-testid="forwarding-limit" aria-live="polite">转发总上限 <strong>{{forwardingLimit ? forwardingLimit + ' Mbps' : '不限速'}}</strong>。本机节点的所有规则和连接共享，上传与下载合计。规则和套餐限速同时生效。</p>
+  <p class="field-tip">每转发 1 MB，节点都要接收和发送各 1 MB。总上限取上下行中较小的非零值，0 表示该方向不限速。</p>
+  <p class="field-tip">启用隧道 Brutal 时，入口和出口都需填写实际上下行带宽。入口 TCP Brutal 需填写上行带宽。填得过高可能导致丢包和延迟。</p>
   <div class="form-section-title">入口配置</div>
   <el-form-item label="允许作为入口"><el-switch v-model="nodeForm.ingress_enabled"/></el-form-item>
   <el-form-item label="入口tcp Brutal">

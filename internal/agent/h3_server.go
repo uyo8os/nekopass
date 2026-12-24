@@ -290,7 +290,7 @@ func (e *Engine) relayH3TCP(ctx context.Context, peer, target net.Conn, allowed 
 	done := make(chan error, 2)
 	for _, pair := range [][2]net.Conn{{target, peer}, {peer, target}} {
 		go func() {
-			_, err := io.Copy(pair[0], pair[1])
+			err := e.bandwidth.copy(ctx, pair[0], pair[1])
 			if half, ok := pair[0].(interface{ CloseWrite() error }); ok {
 				half.CloseWrite()
 			}

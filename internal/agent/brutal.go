@@ -30,7 +30,10 @@ func newDatagramBrutal(c *pb.TunnelCongestion, budget *brutal.Budget) (*datagram
 }
 
 func (e *Engine) sameBrutal(old *pb.NodeConfig, c *pb.ControlMessage) bool {
-	if old.GetBrutalEnabled() != c.Node.GetBrutalEnabled() || old.GetBandwidthUpBps() != c.Node.GetBandwidthUpBps() || old.GetBandwidthDownBps() != c.Node.GetBandwidthDownBps() {
+	// The forwarding limit changes in place. Only a Brutal transport
+	// depends on the bandwidth values when starting its listener.
+	if old.GetBrutalEnabled() != c.Node.GetBrutalEnabled() || old.GetBrutalEnabled() &&
+		(old.GetBandwidthUpBps() != c.Node.GetBandwidthUpBps() || old.GetBandwidthDownBps() != c.Node.GetBandwidthDownBps()) {
 		return false
 	}
 	previous := e.tunnelPolicy.Load()

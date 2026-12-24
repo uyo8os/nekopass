@@ -74,8 +74,12 @@ const server=http.createServer((req,res)=>{
   assert.equal(await parent.getByTestId('deny-udp-ingress-creation').getByRole('checkbox').isChecked(),false);
   await parent.getByTestId('deny-udp-ingress-creation').click();
   assert.equal(await parent.getByTestId('client-tcp-brutal-enabled').getByRole('switch').getAttribute('aria-checked'),'false');await parent.getByTestId('client-tcp-brutal-enabled').click();
-  await input(parent,'上行带宽').fill('200');await input(parent,'下行带宽').fill('1000');
-  assert.equal(await parent.getByText('请填写准确的带宽数值，填写高于实际带宽的数值会导致大幅丢包和延迟',{exact:true}).isVisible(),true);
+  const limit=parent.getByTestId('forwarding-limit').locator('strong')
+  assert.equal(await limit.innerText(),'不限速')
+  await input(parent,'下行带宽').fill('1000');await input(parent,'下行带宽').blur()
+  assert.equal(await limit.innerText(),'1000 Mbps')
+  await input(parent,'上行带宽').fill('200');await input(parent,'上行带宽').blur()
+  assert.equal(await limit.innerText(),'200 Mbps')
   await parent.getByRole('button',{name:'编辑传输协议',exact:true}).click();
   let muxDialog=page.getByRole('dialog',{name:'编辑传输协议',exact:true});
   assert.equal(await muxDialog.getByTestId('mux-enabled').getByRole('switch').getAttribute('aria-checked'),'false');

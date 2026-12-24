@@ -23,7 +23,10 @@ func (e *Engine) relayDatagrams(ctx context.Context, peer, target net.Conn, allo
 		buf := make([]byte, maxDatagram)
 		for {
 			n, err := src.Read(buf)
-			if err != nil || ctx.Err() != nil || !allowed() || !e.targetAllowed(target) {
+			if err != nil || ctx.Err() != nil || e.bandwidth.wait(ctx, n) != nil {
+				return
+			}
+			if !allowed() || !e.targetAllowed(target) {
 				return
 			}
 			_ = dst.SetWriteDeadline(time.Now().Add(time.Second))

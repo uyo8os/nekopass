@@ -278,8 +278,8 @@ func (e *Engine) runUDP(s *udpAssociation, a *Account) {
 				return
 			}
 		case p := <-s.queue:
-			e.udpQueued.Add(-udpQueueCharge(len(p)))
 			ok := e.allowUDPPacket(s, a, len(p))
+			e.udpQueued.Add(-udpQueueCharge(len(p)))
 			if !ok {
 				continue
 			}
@@ -312,6 +312,10 @@ func (e *Engine) allowUDPPacket(s *udpAssociation, a *Account, n int) bool {
 				return false
 			}
 		}
+	}
+	if e.bandwidth.wait(s.ctx, n) != nil || !a.billingAllowed(s.rate) {
+		s.cancel()
+		return false
 	}
 	return true
 }

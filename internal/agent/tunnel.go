@@ -445,14 +445,14 @@ func (e *Engine) handleTunnel(ctx context.Context, upstream net.Conn) {
 	}
 	finished := make(chan error, 2)
 	go func() {
-		err := copyTunnelStream(targetConn, upstream)
+		err := e.bandwidth.copyTunnelStream(ctx, targetConn, upstream)
 		if tcp, ok := targetConn.(*net.TCPConn); ok {
 			_ = tcp.CloseWrite()
 		}
 		finished <- err
 	}()
 	go func() {
-		err := copyTunnelStream(upstream, targetConn)
+		err := e.bandwidth.copyTunnelStream(ctx, upstream, targetConn)
 		if tcp, ok := upstream.(interface{ CloseWrite() error }); ok {
 			_ = tcp.CloseWrite()
 		}
@@ -464,6 +464,7 @@ func (e *Engine) handleTunnel(ctx context.Context, upstream net.Conn) {
 		targetConn.Close()
 	case err = <-finished:
 		if err != nil {
+			cancel()
 			upstream.Close()
 			targetConn.Close()
 		} else {

@@ -261,7 +261,7 @@ func (e *Engine) handleH2(w http.ResponseWriter, r *http.Request) {
 	}()
 	upload := make(chan error, 1)
 	go func() {
-		_, err := io.Copy(target, r.Body)
+		err := e.bandwidth.copy(ctx, target, r.Body)
 		if conn, ok := target.(*net.TCPConn); ok {
 			conn.CloseWrite()
 		}
@@ -275,6 +275,9 @@ func (e *Engine) handleH2(w http.ResponseWriter, r *http.Request) {
 	for {
 		n, err := target.Read(*buffer)
 		if n > 0 {
+			if e.bandwidth.wait(ctx, n) != nil {
+				return
+			}
 			var header [4]byte
 			binary.BigEndian.PutUint32(header[:], uint32(n))
 			if _, writeErr := w.Write(header[:]); writeErr != nil {
