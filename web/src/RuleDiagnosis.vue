@@ -70,7 +70,14 @@ function shortText(value: string, maxUnits: number) {
         </svg>
       </div>
       <div class="diagnosis-legend"><span><i class="reachable" />可达</span><span><i class="unreachable" />不可达</span><span><i class="unknown" />无法确认 / 未检测</span><span v-if="loading" role="status">正在重新诊断…</span></div>
-      <details class="diagnosis-details"><summary>查看链路结果（{{ result.links.length }}）</summary><ul><li v-for="(link, index) in result.links" :key="index"><span>{{ names.get(link.source)?.name || link.source }} → {{ names.get(link.target)?.name || link.target }}</span><strong :class="link.status">{{ linkText(link) }}</strong><span v-if="link.reason" class="diagnosis-reason">{{ link.reason }}</span></li></ul></details>
+      <details class="diagnosis-details" :open="result.links.some(link => link.status === 'unreachable')">
+        <summary>查看链路结果（{{ result.links.length }}）</summary>
+        <ul><li v-for="(link, index) in result.links" :key="index">
+          <span>{{ names.get(link.source)?.name || link.source }} → {{ names.get(link.target)?.name || link.target }}</span>
+          <strong :class="link.status">{{ linkText(link) }}</strong>
+          <span v-if="link.reason" class="diagnosis-reason">{{ link.reason }}</span>
+        </li></ul>
+      </details>
       <p class="diagnosis-note">{{ result.protocol === 'udp' ? 'UDP 无响应时无法确认可达性；诊断结果不代表实际业务连通性。' : '时间为各链路检测耗时，不代表用户端的实际访问延迟。' }}</p>
     </template>
     <template #footer><el-button @click="emit('close')">关闭</el-button></template>
@@ -111,7 +118,8 @@ function shortText(value: string, maxUnits: number) {
 .diagnosis-details li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px 12px; padding: 8px 0; border-bottom: 1px solid var(--border); }
 .diagnosis-details li > span:first-child { min-width: min(260px, 100%); }
 .diagnosis-details strong.reachable { color: #13855b; }.diagnosis-details strong.unreachable { color: #d63d4e; }
-.diagnosis-reason { color: var(--muted); overflow-wrap: anywhere; }
+.diagnosis-reason { flex: 1 1 300px; color: var(--muted); overflow-wrap: anywhere; line-height: 1.6; }
+.diagnosis-details strong.unreachable + .diagnosis-reason { color: var(--el-text-color-primary); }
 .diagnosis-note { line-height: 1.6; margin: 16px 0 0; }
 .dark .diagnosis-edge.reachable, .dark .diagnosis-label.reachable, .dark .diagnosis-details strong.reachable { color: #64d8aa; }
 .dark .diagnosis-edge.unreachable, .dark .diagnosis-label.unreachable, .dark .diagnosis-details strong.unreachable { color: #ff8a99; }

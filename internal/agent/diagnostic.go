@@ -2,14 +2,19 @@ package agent
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"net"
 	"strconv"
 	"sync"
+	"syscall"
 	"time"
 
+	"github.com/nekopass/nekopass/internal/handshakereplay"
 	pb "github.com/nekopass/nekopass/internal/protocol"
 	"github.com/nekopass/nekopass/internal/tunnel"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const diagnosticMaxTasks = 32
@@ -113,6 +118,26 @@ func (e *Engine) diagnose(ctx context.Context, config *pb.ControlMessage, task *
 	}
 	var target, network string
 	switch task.Kind {
+	case "handshake_check":
+		if task.EgressNodeId != config.Node.NodeId || !config.Node.TunnelExitEnabled || !tunnel.Random(config.Node.TunnelProtocol) {
+			return result
+		}
+		for _, grant := range config.EgressRules {
+			if grant.RuleId == task.RuleId && grant.IngressNodeId == task.IngressNodeId && (grant.ExpiresUnix == 0 || time.Now().Unix() < grant.ExpiresUnix) {
+				e.mu.Lock()
+				claims, ok := e.replay.(*sharedHandshakeClaims)
+				e.mu.Unlock()
+				if ok {
+					result.Reason = claims.checkRoute(ctx)
+					result.Status = "unreachable"
+					if result.Reason == "" {
+						result.Status = "reachable"
+					}
+				}
+				break
+			}
+		}
+		return result
 	case "target":
 		if task.EgressNodeId == 0 && r != nil && r.EgressNodeId == 0 && r.EgressGroupId == 0 {
 			network = r.Protocol
@@ -145,7 +170,7 @@ func (e *Engine) diagnose(ctx context.Context, config *pb.ControlMessage, task *
 		start := time.Now()
 		conn, err := e.dialTarget(ctx, "tcp", target)
 		if err != nil {
-			diagnosticError(result, ctx)
+			diagnosticError(result, ctx, err)
 			return result
 		}
 		conn.Close()
@@ -191,7 +216,7 @@ func (e *Engine) diagnose(ctx context.Context, config *pb.ControlMessage, task *
 			}
 		}
 		if err != nil {
-			diagnosticError(result, ctx)
+			diagnosticError(result, ctx, err)
 			return result
 		}
 		result.Status, result.Reason, result.LatencyMs = "reachable", "", time.Since(start).Milliseconds()
@@ -202,9 +227,51 @@ func (e *Engine) diagnose(ctx context.Context, config *pb.ControlMessage, task *
 	}
 }
 
-func diagnosticError(result *pb.DiagnosticResult, ctx context.Context) {
+func diagnosticError(result *pb.DiagnosticResult, ctx context.Context, err error) {
 	result.Status, result.Reason = "unreachable", "connection_failed"
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+	var dns *net.DNSError
+	var op *net.OpError
+	switch {
+	case errors.Is(err, errRandomConfig):
+		result.Reason = "random_config"
+	case errors.Is(err, errRandomHandshake):
+		result.Reason = "random_handshake"
+	case errors.As(err, &dns):
+		result.Reason = "dns"
+	case errors.Is(err, syscall.ECONNREFUSED):
+		result.Reason = "refused"
+	case errors.Is(err, syscall.ENETUNREACH), errors.Is(err, syscall.EHOSTUNREACH):
+		result.Reason = "no_route"
+	case errors.Is(ctx.Err(), context.DeadlineExceeded), errors.Is(err, context.DeadlineExceeded), errors.As(err, &op) && op.Timeout():
 		result.Reason = "timeout"
 	}
+}
+
+// Probe the same authenticated RPC as a real handshake with a fresh, unrelated
+// digest. Never reuse a tunnel claim or consult the offline retry window.
+func (s *sharedHandshakeClaims) checkRoute(ctx context.Context) string {
+	var digest [32]byte
+	rand.Read(digest[:])
+	call, cancel := context.WithTimeout(s.ctx, diagnosticTimeout)
+	defer cancel()
+	stop := context.AfterFunc(ctx, cancel)
+	defer stop()
+	reply, err := s.client.ClaimHandshake(call, &pb.HandshakeClaim{Digest: digest[:], ExpiresUnix: handshakereplay.Expiry(time.Now().Unix())})
+	switch status.Code(err) {
+	case codes.OK:
+		if reply.GetClaimed() {
+			return ""
+		}
+	case codes.PermissionDenied:
+		return "claim_denied"
+	case codes.Unimplemented, codes.NotFound:
+		return "claim_missing"
+	case codes.Unauthenticated:
+		return "claim_auth"
+	case codes.InvalidArgument:
+		return "claim_time"
+	case codes.DeadlineExceeded:
+		return "claim_timeout"
+	}
+	return "claim_failed"
 }

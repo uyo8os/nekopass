@@ -5,11 +5,45 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	pb "github.com/nekopass/nekopass/internal/protocol"
 )
+
+func TestDiagnosticClockOffsets(t *testing.T) {
+	f := newSecurityFixture(t)
+	ctx := t.Context()
+	var ids []int64
+	t.Cleanup(func() { f.p.Exec(context.Background(), "DELETE FROM nodes WHERE id=ANY($1)", ids) })
+	for _, delta := range []int64{0, -75, 135} {
+		var node int64
+		if err := f.p.QueryRow(ctx, "INSERT INTO nodes(name,token_hash) VALUES($1,$2) RETURNING id", Secret(), Hash(Secret())).Scan(&node); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, node)
+		if _, err := f.p.Exec(ctx, `INSERT INTO node_probe_counters(node_id,boot_id,sampled_at,received_at,counters,updated_at,last_seen)
+ VALUES($1,'one',floor(extract(epoch FROM now()))::bigint+$2,now(),'{}',now(),now())`, node, delta); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, b, c := ids[0], ids[1], ids[2]
+	offsets := f.s.diagnosticClockOffsets(ctx, ids)
+	if !strings.Contains(diagnosticClockHint(offsets, a, b), "快约 75 秒") || !strings.Contains(diagnosticClockHint(offsets, a, c), "慢约 135 秒") || diagnosticClockHint(offsets, b, a) != "" || !strings.Contains(diagnosticClockHint(offsets, c, c), "主控") {
+		t.Fatal(offsets)
+	}
+	if _, err := f.p.Exec(ctx, `UPDATE node_probe_counters SET updated_at=now()-interval '5 minutes' WHERE node_id=$1`, b); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.p.Exec(ctx, `INSERT INTO node_probe_counters(node_id,boot_id,sampled_at,received_at,counters,updated_at,last_seen)
+ VALUES($1,'two',1,now(),'{}',now(),now())`, c); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.s.diagnosticClockOffsets(ctx, ids); len(got) != 1 || got[a] != 0 {
+		t.Fatal(got)
+	}
+}
 
 func TestDiagnoseRuleAuthorizationAndOffline(t *testing.T) {
 	f := newSecurityFixture(t)

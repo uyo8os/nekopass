@@ -24,7 +24,15 @@ location / {
 
 生产环境可用已有公共 CA 证书，或让 Nginx 终止 TLS。使用 Nginx 时，安装器选择 `proxy` 模式，在独立域名的 HTTPS `server` 中配置公共 CA 证书并启用 HTTP/2：
 
-节点运行时通过 gRPC 双向流接口 `/apacrerx.v1.Control/Connect` 与主控通信。系统设置中的 Agent 通信地址只填写域名和可选端口，Agent 会自动使用该接口路径。
+系统设置中的 Agent 通信地址只填写域名和可选端口。反向代理和防火墙需要允许以下三个 gRPC 路径，保留原始路径和认证头。
+
+| 路径 | 用途 |
+| --- | --- |
+| `/apacrerx.v1.Control/Connect` | 节点心跳、配置同步和诊断任务 |
+| `/apacrerx.v1.Control/ClaimHandshake` | 出口向主控登记加密握手，防止重复使用 |
+| `/apacrerx.v1.Control/ReportTraffic` | 节点上报业务流量 |
+
+只放行 `Connect` 时，节点仍可能显示在线，但全随机加密握手可能失败，流量也可能无法上报。如果规则诊断提示 `ClaimHandshake` 被拒绝，请在代理或防火墙日志中查看出口发往该路径的请求。修正后保持加密开启，重新诊断并检查流量上报。转发规则中的「发送 Proxy Protocol」在隧道建立后生效。
 
 ```nginx
 location / {

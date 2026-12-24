@@ -9,6 +9,8 @@ location / {
 
 # On a separate Agent TLS virtual host/port, use this location instead.
 # Agent server must be configured with that public host:port.
+# Allow all three RPCs through any upstream path filters: Connect,
+# ClaimHandshake and ReportTraffic under /apacrerx.v1.Control/.
 # The gRPC backend is plaintext when no legacy gRPC certificates are configured.
 # location / {
 #     grpc_pass grpc://127.0.0.1:9443;

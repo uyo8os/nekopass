@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,7 +19,10 @@ import (
 	"github.com/nekopass/nekopass/internal/control"
 	pb "github.com/nekopass/nekopass/internal/protocol"
 	"github.com/nekopass/nekopass/internal/store"
+	"github.com/nekopass/nekopass/internal/tunnelcrypto"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // This covers the real HTTP request -> StreamServer.Connect -> runSession ->
@@ -110,7 +115,7 @@ func TestDiagnosticRealAgentControlStream(t *testing.T) {
 		h.ServeHTTP(w, r)
 		return w
 	}
-	w := request("rules", "POST", control.RuleInput{NodeID: node, Name: "diagnostic e2e", Protocol: "tcp", Enabled: true, Targets: []string{target.Addr().String(), unreachable}})
+	w := request("rules", "POST", control.RuleInput{NodeID: node, Name: "diagnostic e2e", Protocol: "tcp", ListenPort: availableTunnelTestPort(t), Enabled: true, Targets: []string{target.Addr().String(), unreachable}})
 	if w.Code != 200 {
 		t.Fatalf("create rule: %d %s", w.Code, w.Body.String())
 	}
@@ -124,7 +129,17 @@ func TestDiagnosticRealAgentControlStream(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	grpcServer := grpc.NewServer()
+	// Simulate a gRPC proxy that forwards Connect but rejects
+	// ClaimHandshake. A live control stream alone cannot confirm this RPC.
+	var denyClaim atomic.Bool
+	var blocked atomic.Int32
+	grpcServer := grpc.NewServer(grpc.UnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
+		if info.FullMethod == pb.Control_ClaimHandshake_FullMethodName && denyClaim.Load() {
+			blocked.Add(1)
+			return nil, status.Error(codes.PermissionDenied, "private proxy details")
+		}
+		return next(ctx, req)
+	}))
 	pb.RegisterControlServer(grpcServer, &control.StreamServer{Server: s})
 	go grpcServer.Serve(listen)
 	defer grpcServer.Stop()
@@ -154,6 +169,7 @@ func TestDiagnosticRealAgentControlStream(t *testing.T) {
 	}
 	var output struct {
 		Links []struct {
+			Reason  string `json:"reason"`
 			Status  string `json:"status"`
 			Latency *int64 `json:"latency_ms"`
 		} `json:"links"`
@@ -168,4 +184,123 @@ func TestDiagnosticRealAgentControlStream(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT COALESCE((SELECT traffic FROM rule_usage WHERE rule_id=$1),0)`, created.ID).Scan(&traffic); err != nil || traffic != 0 {
 		t.Fatalf("diagnostic charged traffic: %d %v", traffic, err)
 	}
+
+	t.Run("raw_tcp_security_switch", func(t *testing.T) {
+		var exit int64
+		exitKey := control.Secret()
+		if err := pool.QueryRow(ctx, `INSERT INTO nodes(name,token_hash,token,public_address,ingress_enabled)
+ VALUES($1,$2,$3,'127.0.0.1',false) RETURNING id`, control.Secret(), control.Hash(exitKey), exitKey).Scan(&exit); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			pool.Exec(ctx, "DELETE FROM rules WHERE egress_node_id=$1", exit)
+			pool.Exec(ctx, "DELETE FROM nodes WHERE id=$1", exit)
+		}()
+		if _, err := pool.Exec(ctx, "INSERT INTO node_group_members(group_id,node_id) VALUES($1,$2)", group, exit); err != nil {
+			t.Fatal(err)
+		}
+		exitEngine := NewEngine(100)
+		exitCtx, stop := context.WithCancel(ctx)
+		stopped := make(chan error, 1)
+		go func() { stopped <- Run(exitCtx, exitEngine, "http://"+listen.Addr().String(), exitKey) }()
+		defer func() { stop(); <-stopped; exitEngine.Close() }()
+		backend, _ := inboundEcho(t, false)
+		port := availableTunnelTestPort(t)
+		type route struct {
+			proxy string
+			id    int64
+			port  int
+		}
+		routes := []route{{proxy: "v1"}, {proxy: "v2"}}
+		for _, cipher := range []string{"", tunnelcrypto.ChaCha20Poly1305, tunnelcrypto.AES256GCM} {
+			cfg := control.NodeProtocolsInput{TunnelTransport: "raw_tcp", TunnelSecurity: "none", TunnelListenHost: "127.0.0.1", TunnelListenPort: port, TunnelPublicHost: "127.0.0.1", TunnelExitEnabled: true, AllowedIngressIDs: []int64{node}}
+			if cipher != "" {
+				cfg.TunnelSecurity = "random"
+				cfg.Random = &control.TunnelRandomConfig{Cipher: cipher}
+			}
+			if _, err := pool.Exec(ctx, "UPDATE users SET is_admin=true WHERE id=$1", user); err != nil {
+				t.Fatal(err)
+			}
+			saved := request(fmt.Sprintf("admin/nodes/%d/protocols", exit), "PUT", cfg)
+			if _, err := pool.Exec(ctx, "UPDATE users SET is_admin=false WHERE id=$1", user); err != nil {
+				t.Fatal(err)
+			}
+			if saved.Code != 200 {
+				t.Fatalf("save: %d %s", saved.Code, saved.Body.String())
+			}
+			for i, r := range routes {
+				if r.id != 0 {
+					continue
+				}
+				forwardPort := availableTunnelTestPort(t)
+				for forwardPort == port || forwardPort == routes[0].port {
+					forwardPort = availableTunnelTestPort(t)
+				}
+				w := request("rules", "POST", control.RuleInput{NodeID: node, EgressNodeID: exit, Name: "via exit " + r.proxy, Protocol: "tcp", ListenPort: forwardPort, ProxySend: r.proxy, Enabled: true, Targets: []string{backend}})
+				if w.Code != 200 {
+					t.Fatalf("rule: %d %s", w.Code, w.Body.String())
+				}
+				var rule struct{ ID int64 }
+				if err := json.Unmarshal(w.Body.Bytes(), &rule); err != nil {
+					t.Fatal(err)
+				}
+				routes[i].id = rule.ID
+				routes[i].port = forwardPort
+			}
+			until := time.Now().Add(12 * time.Second)
+			for {
+				var ready bool
+				if err := pool.QueryRow(ctx, `SELECT count(*)=2 FROM nodes WHERE id IN ($1,$2) AND last_seen IS NOT NULL AND sync_error='' AND applied_revision>=(SELECT value FROM revision WHERE id=1)`, node, exit).Scan(&ready); err != nil {
+					t.Fatal(err)
+				}
+				if ready {
+					break
+				}
+				if time.Now().After(until) {
+					a, _ := engine.Report()
+					b, _ := exitEngine.Report()
+					t.Fatal("sync timeout", cipher, a.AppliedRevision, a.Error, b.AppliedRevision, b.Error)
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+			if cipher == tunnelcrypto.AES256GCM {
+				denyClaim.Store(true)
+				path := fmt.Sprintf("rules/%d/diagnose", routes[1].id)
+				w := request(path, "POST", nil)
+				for w.Code == http.StatusTooManyRequests && time.Now().Before(until) {
+					time.Sleep(250 * time.Millisecond)
+					w = request(path, "POST", nil)
+				}
+				denyClaim.Store(false)
+				if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &output) != nil || len(output.Links) != 2 ||
+					output.Links[0].Status != "unreachable" || output.Links[1].Status != "not_checked" ||
+					blocked.Load() != 2 || !strings.Contains(output.Links[0].Reason, "ClaimHandshake 被拒绝") ||
+					strings.Contains(w.Body.String(), "private proxy details") {
+					t.Fatalf("diagnose %s: %d %s", cipher, w.Code, w.Body.String())
+				}
+			}
+			for _, r := range routes {
+				t.Run(cipher+"/"+r.proxy, func(t *testing.T) {
+					c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", r.port), time.Second)
+					if err != nil {
+						t.Fatal(err)
+					}
+					c.SetDeadline(time.Now().Add(3 * time.Second))
+					defer c.Close()
+					if _, err := io.WriteString(c, "test"); err != nil {
+						t.Fatal(err)
+					}
+					reader, addrs, err := readProxy(c, r.proxy, []string{"127.0.0.1/32"})
+					if err != nil || addrs.src.String() != c.LocalAddr().String() {
+						t.Fatal(cipher, r.proxy, addrs, err)
+					}
+					c.SetDeadline(time.Now().Add(3 * time.Second))
+					var b [4]byte
+					if _, err := io.ReadFull(reader, b[:]); err != nil || string(b[:]) != "test" {
+						t.Fatal(cipher, err, b)
+					}
+				})
+			}
+		}
+	})
 }

@@ -11,13 +11,20 @@ import (
 	"github.com/nekopass/nekopass/internal/tunnelcrypto"
 )
 
+var errRandomHandshake = errors.New("random tunnel handshake failed")
+var errRandomConfig = errors.New("random encryption settings missing")
+
 func dialRandom(ctx context.Context, conn net.Conn, r *pb.Rule) (*tunnelcrypto.Conn, error) {
 	if r.Random == nil {
 		conn.Close()
-		return nil, errors.New("random encryption settings missing")
+		return nil, errRandomConfig
 	}
 	transport, _ := tunnel.Split(r.TunnelProtocol)
-	return tunnelcrypto.Dial(ctx, conn, tunnelcrypto.ClientConfig{Cipher: r.Random.Cipher, Key: r.Random.Key, LinkKey: r.TunnelToken, Transport: transport, IngressID: r.IngressNodeId, ExitID: r.EgressNodeId})
+	secured, err := tunnelcrypto.Dial(ctx, conn, tunnelcrypto.ClientConfig{Cipher: r.Random.Cipher, Key: r.Random.Key, LinkKey: r.TunnelToken, Transport: transport, IngressID: r.IngressNodeId, ExitID: r.EgressNodeId})
+	if err != nil {
+		return nil, errors.Join(errRandomHandshake, err)
+	}
+	return secured, nil
 }
 
 // Work is bounded before launching a handshake. Invalid clients receive no
@@ -32,7 +39,7 @@ type randomListener struct {
 
 func (e *Engine) newRandomListener(ctx context.Context, ln net.Listener, node *pb.NodeConfig) (net.Listener, error) {
 	if node.Random == nil {
-		return nil, errors.New("random encryption settings missing")
+		return nil, errRandomConfig
 	}
 	transport, _ := tunnel.Split(node.TunnelProtocol)
 	server, err := tunnelcrypto.NewServer(tunnelcrypto.ServerConfig{Cipher: node.Random.Cipher, Key: node.Random.Key, Transport: transport, ExitID: node.NodeId, Replay: e.replay, LinkKey: func(id int64) (string, bool) {

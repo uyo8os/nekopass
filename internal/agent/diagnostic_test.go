@@ -2,14 +2,17 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
+	"syscall"
 	"testing"
 	"time"
 
 	pb "github.com/nekopass/nekopass/internal/protocol"
 	"github.com/nekopass/nekopass/internal/tunnel"
+	"github.com/nekopass/nekopass/internal/tunnelcrypto"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
@@ -54,8 +57,26 @@ func TestDiagnosticTargetPolicyAndAuthorization(t *testing.T) {
 	}
 }
 
+func TestDiagnosticFailureStages(t *testing.T) {
+	for want, err := range map[string]error{
+		"random_handshake":  errors.Join(errRandomHandshake, context.DeadlineExceeded),
+		"random_config":     errRandomConfig,
+		"dns":               &net.DNSError{Err: "no such host"},
+		"refused":           &net.OpError{Op: "dial", Err: syscall.ECONNREFUSED},
+		"no_route":          syscall.EHOSTUNREACH,
+		"timeout":           context.DeadlineExceeded,
+		"connection_failed": errors.New("private details"),
+	} {
+		var got pb.DiagnosticResult
+		diagnosticError(&got, context.Background(), err)
+		if got.Status != "unreachable" || got.Reason != want {
+			t.Errorf("want %s, got %s", want, got.Reason)
+		}
+	}
+}
+
 func TestDiagnosticExitGrantAndTunnel(t *testing.T) {
-	for _, mode := range []string{"plain_tcp", "tls_h2", "plain_udp"} {
+	for _, mode := range []string{"plain_tcp", "random_tcp", "tls_h2", "plain_udp"} {
 		t.Run(mode, func(t *testing.T) {
 			ln, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
@@ -67,6 +88,9 @@ func TestDiagnosticExitGrantAndTunnel(t *testing.T) {
 			rule.TunnelProtocol = mode
 			rule.Enabled = true
 			rule.Protocol = "tcp"
+			if tunnel.Random(mode) {
+				randomFixture(t, exitConfig, rule, tunnelcrypto.ChaCha20Poly1305)
+			}
 			if tunnel.UDP(mode) {
 				rule.Protocol = "udp"
 				exitConfig.EgressRules[0].Protocol = "udp"

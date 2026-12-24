@@ -11,7 +11,9 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/nekopass/nekopass/internal/handshakereplay"
 	pb "github.com/nekopass/nekopass/internal/protocol"
+	"github.com/nekopass/nekopass/internal/tunnel"
 )
 
 // Diagnostic requests are ephemeral and bounded. They contain only identifiers;
@@ -40,6 +42,7 @@ type diagnosticResult struct {
 	status  string
 	latency int64
 	reason  string
+	failure string
 }
 type diagnosticNode struct {
 	ID      string `json:"id"`
@@ -53,6 +56,7 @@ type diagnosticLink struct {
 	Status    string `json:"status"`
 	LatencyMS *int64 `json:"latency_ms,omitempty"`
 	Reason    string `json:"reason,omitempty"`
+	failure   string
 }
 type diagnosticOutput struct {
 	RuleID   int64            `json:"rule_id"`
@@ -68,6 +72,55 @@ type diagnosticMachine struct {
 	version                     int32
 	applied                     int64
 	syncError                   string
+	tunnelProtocol              string
+}
+
+// The panel stamps updated_at only for a new sample, not for repeated
+// heartbeats. Ignore stale samples and shared IDs with ambiguous machine clocks.
+func (s *Server) diagnosticClockOffsets(ctx context.Context, ids []int64) map[int64]int64 {
+	if len(ids) == 0 {
+		return nil
+	}
+	rows, err := s.Pool.Query(ctx, `SELECT node_id,min(sampled_at - floor(extract(epoch FROM updated_at))::bigint)
+ FROM node_probe_counters WHERE node_id=ANY($1::bigint[]) AND last_seen>now()-interval '12 seconds'
+ GROUP BY node_id HAVING count(*)=1 AND min(updated_at)>now()-interval '90 seconds'`, ids)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	offsets := make(map[int64]int64)
+	for rows.Next() {
+		var id, offset int64
+		if err := rows.Scan(&id, &offset); err != nil {
+			return nil
+		}
+		offsets[id] = offset
+	}
+	if rows.Err() != nil {
+		return nil
+	}
+	return offsets
+}
+
+func diagnosticClockHint(offsets map[int64]int64, ingress, exit int64) string {
+	in, ok := offsets[ingress]
+	if !ok {
+		return ""
+	}
+	// Allow for sampling, truncation to seconds and control stream latency.
+	const margin = 3
+	if out, ok := offsets[exit]; ok {
+		if in > out+handshakereplay.FutureSeconds+margin {
+			return fmt.Sprintf("探针显示入口比出口快约 %d 秒，请校准两端系统时间", in-out)
+		}
+		if in < out-handshakereplay.PastSeconds-margin {
+			return fmt.Sprintf("探针显示入口比出口慢约 %d 秒，请校准两端系统时间", out-in)
+		}
+	}
+	if in > handshakereplay.FutureSeconds+margin || in < -handshakereplay.PastSeconds-margin {
+		return fmt.Sprintf("探针显示入口与主控时间偏差约 %+d 秒，请检查时间同步", in)
+	}
+	return ""
 }
 
 func (m diagnosticMachine) unavailable(revision int64) string {
@@ -118,6 +171,24 @@ func (d *diagnosticRegistry) finish(user int64, ids []string) {
 	d.count--
 }
 
+var diagnosticFailures = map[string]string{
+	"timeout":          "连接超时，请检查网络和防火墙",
+	"dns":              "域名解析失败，请检查地址和 DNS",
+	"refused":          "连接被拒绝，请检查监听端口和端口映射",
+	"no_route":         "网络或主机不可达，请检查路由",
+	"random_config":    "入口缺少全随机加密配置，请检查配置同步",
+	"random_handshake": "TCP 已连接，全随机加密握手失败。请检查两端配置同步和系统时间",
+}
+
+var claimFailures = map[string]string{
+	"claim_denied":  "出口调用主控 ClaimHandshake 被拒绝，请检查防火墙和反向代理的路径放行规则",
+	"claim_missing": "出口找不到主控 ClaimHandshake 接口，请检查反向代理路径和主控版本",
+	"claim_auth":    "出口调用主控 ClaimHandshake 未通过认证，请检查节点凭据和反代认证头",
+	"claim_time":    "主控未接受握手校验时间，请检查出口和主控的系统时间",
+	"claim_timeout": "出口调用主控 ClaimHandshake 超时，请检查控制连接",
+	"claim_failed":  "出口调用主控 ClaimHandshake 失败，请检查主控和反向代理日志",
+}
+
 // Results are accepted only from the node assigned the corresponding task.
 // Agent-provided reasons are mapped to fixed public text, never exposed raw.
 func (s *Server) diagnosticExchange(nodeID int64, report *pb.AgentMessage, reply *pb.ControlMessage) {
@@ -139,9 +210,12 @@ func (s *Server) diagnosticExchange(nodeID int64, report *pb.AgentMessage, reply
 				r = diagnosticResult{status: "reachable", latency: result.LatencyMs}
 			}
 		case "unreachable":
-			r = diagnosticResult{status: "unreachable", reason: "连接失败"}
-			if result.Reason == "timeout" {
-				r.reason = "连接超时"
+			r = diagnosticResult{status: "unreachable", reason: "连接失败", failure: "connection_failed"}
+			if p.task.Kind == "handshake_check" {
+				r.reason = claimFailures[result.Reason]
+			} else if text := diagnosticFailures[result.Reason]; text != "" {
+				r.reason = text
+				r.failure = result.Reason
 			}
 		case "unknown":
 			r = diagnosticResult{status: "unknown", reason: "无法确认目标是否可达"}
@@ -173,6 +247,14 @@ type diagnosticWork struct {
 	nodeID int64
 	task   *pb.DiagnosticTask
 	result chan diagnosticResult
+	check  *diagnosticLink
+}
+
+func (w diagnosticWork) destination(out *diagnosticOutput) *diagnosticLink {
+	if w.check != nil {
+		return w.check
+	}
+	return &out.Links[w.index]
 }
 
 // Each phase has a bounded deadline. Remove unanswered tasks immediately after
@@ -180,7 +262,7 @@ type diagnosticWork struct {
 func (s *Server) runDiagnosticPhase(ctx context.Context, out *diagnosticOutput, work []diagnosticWork, taskIDs *[]string) {
 	if ctx.Err() != nil {
 		for _, item := range work {
-			out.Links[item.index].Reason = "节点未在规定时间内返回结果"
+			item.destination(out).Reason = "节点未在规定时间内返回结果"
 		}
 		return
 	}
@@ -192,8 +274,9 @@ func (s *Server) runDiagnosticPhase(ctx context.Context, out *diagnosticOutput, 
 	s.diagnostics.mu.Unlock()
 	for _, item := range work {
 		apply := func(result diagnosticResult) {
-			l := &out.Links[item.index]
+			l := item.destination(out)
 			l.Status, l.Reason = result.status, result.reason
+			l.failure = result.failure
 			if result.status == "reachable" {
 				value := result.latency
 				l.LatencyMS = &value
@@ -209,7 +292,7 @@ func (s *Server) runDiagnosticPhase(ctx context.Context, out *diagnosticOutput, 
 			case result := <-item.result:
 				apply(result)
 			default:
-				out.Links[item.index].Reason = "节点未在规定时间内返回结果"
+				item.destination(out).Reason = "节点未在规定时间内返回结果"
 			}
 		}
 	}
@@ -287,7 +370,7 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request) {
 	}
 	var routes []route
 	if egressNode != 0 || egressGroup != 0 {
-		rows, err = s.Pool.Query(ctx, `SELECT o.ingress_node_id,n.id,n.name,n.public_address,n.enabled,COALESCE(n.last_seen>now()-interval '12 seconds',false),n.protocol_version,n.applied_revision,n.sync_error FROM rule_outbound_routes o JOIN nodes n ON n.id=o.egress_node_id WHERE o.rule_id=$1 ORDER BY o.ingress_node_id,n.sort_order NULLS LAST,n.id`, id)
+		rows, err = s.Pool.Query(ctx, `SELECT o.ingress_node_id,n.id,n.name,n.public_address,n.enabled,COALESCE(n.last_seen>now()-interval '12 seconds',false),n.protocol_version,n.applied_revision,n.sync_error,n.tunnel_protocol FROM rule_outbound_routes o JOIN nodes n ON n.id=o.egress_node_id WHERE o.rule_id=$1 ORDER BY o.ingress_node_id,n.sort_order NULLS LAST,n.id`, id)
 		if err != nil {
 			s.dbError(w, err)
 			return
@@ -295,7 +378,7 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request) {
 		for rows.Next() {
 			var x route
 			x.out.authorized = true
-			if err = rows.Scan(&x.in, &x.out.id, &x.out.name, &x.out.address, &x.out.enabled, &x.out.online, &x.out.version, &x.out.applied, &x.out.syncError); err != nil {
+			if err = rows.Scan(&x.in, &x.out.id, &x.out.name, &x.out.address, &x.out.enabled, &x.out.online, &x.out.version, &x.out.applied, &x.out.syncError, &x.out.tunnelProtocol); err != nil {
 				break
 			}
 			routes = append(routes, x)
@@ -444,6 +527,29 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		var second []diagnosticWork
+		// An exit may be online even when the reverse proxy rejects the
+		// separate handshake RPC. Check it once per failed exit, never by
+		// contacting a business target through an unverified tunnel.
+		checks := make(map[int64]*diagnosticLink)
+		var clockIDs []int64
+		var failedEncrypted []routeEdge
+		for _, edge := range routeEdges {
+			link := &out.Links[edge.index]
+			// Older agents only report connection_failed. Never infer that
+			// TCP connected from this generic result.
+			if !tunnel.Random(exits[edge.egress].tunnelProtocol) || (link.failure != "random_handshake" && link.failure != "connection_failed") {
+				continue
+			}
+			failedEncrypted = append(failedEncrypted, edge)
+			clockIDs = append(clockIDs, edge.ingress, edge.egress)
+			if via[edge.egress] != 0 || checks[edge.egress] != nil || exits[edge.egress].unavailable(revision) != "" {
+				continue
+			}
+			check := &diagnosticLink{}
+			checks[edge.egress] = check
+			task := &pb.DiagnosticTask{TaskId: Secret(), Kind: "handshake_check", RuleId: id, IngressNodeId: edge.ingress, EgressNodeId: edge.egress}
+			second = append(second, diagnosticWork{nodeID: edge.egress, task: task, result: make(chan diagnosticResult, 1), check: check})
+		}
 		for _, item := range work[firstWorkCount:] {
 			if ingress := via[item.task.EgressNodeId]; ingress != 0 {
 				item.task.IngressNodeId = ingress
@@ -451,6 +557,29 @@ func (s *Server) diagnoseRule(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		s.runDiagnosticPhase(deadline, &out, second, &taskIDs)
+		offsets := s.diagnosticClockOffsets(deadline, clockIDs)
+		for _, edge := range failedEncrypted {
+			link := &out.Links[edge.index]
+			prefix := "全随机加密握手失败。"
+			if link.failure == "connection_failed" {
+				prefix = "全随机加密隧道连接失败。"
+				link.Reason = prefix + "节点未报告失败阶段，请检查节点版本、隧道端口和配置同步"
+			}
+			if check := checks[edge.egress]; check != nil {
+				switch check.Status {
+				case "unreachable":
+					if check.Reason != "" {
+						link.Reason = prefix + check.Reason
+						continue
+					}
+				case "reachable":
+					link.Reason = prefix + "出口到主控的握手校验接口正常，请检查两端配置同步、系统时间及隧道端口映射"
+				}
+			}
+			if hint := diagnosticClockHint(offsets, edge.ingress, edge.egress); hint != "" {
+				link.Reason = prefix + hint
+			}
+		}
 	}
 	if ctx.Err() != nil {
 		return
