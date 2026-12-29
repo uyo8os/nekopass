@@ -521,7 +521,7 @@ func (e *Engine) releaseMuxCarrier(ingress int64, network string) {
 		delete(e.muxCarriers, key)
 	}
 }
-func (e *Engine) serveRawMux(ctx context.Context, c net.Conn, ingress int64, key string) {
+func (e *Engine) serveRawMux(ctx context.Context, c, carrier net.Conn, ingress int64, key string) {
 	bounded := newMuxBudgetConn(c, &e.h2.rawMux.queued)
 	session, err := yamux.Server(bounded, muxYamuxConfig())
 	if err != nil {
@@ -555,6 +555,15 @@ func (e *Engine) serveRawMux(ctx context.Context, c net.Conn, ingress int64, key
 			}
 		}
 	}()
+	// A health-only carrier should not take an upload group slot.
+	// Wait for all stream handlers before deregistering the physical socket.
+	var unregister func()
+	register := sync.OnceFunc(func() { unregister = e.exitTCPBrutal.register(carrier) })
+	defer func() {
+		if unregister != nil {
+			unregister()
+		}
+	}()
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	for {
@@ -582,11 +591,11 @@ func (e *Engine) serveRawMux(ctx context.Context, c net.Conn, ingress int64, key
 					idle.Store(time.Now().UnixNano())
 				}
 			}()
-			e.handleMuxStream(ctx, conn, ingress, key)
+			e.handleMuxStream(ctx, conn, ingress, key, register)
 		}()
 	}
 }
-func (e *Engine) handleMuxStream(parent context.Context, conn net.Conn, ingress int64, key string) {
+func (e *Engine) handleMuxStream(parent context.Context, conn net.Conn, ingress int64, key string, register func()) {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
@@ -620,6 +629,7 @@ func (e *Engine) handleMuxStream(parent context.Context, conn net.Conn, ingress 
 		conn.Write([]byte{0})
 		return
 	}
+	register()
 	policy := e.tunnelPolicy.Load()
 	timeout := policy.dialTimeout
 	if timeout <= 0 {

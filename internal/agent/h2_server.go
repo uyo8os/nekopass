@@ -22,6 +22,7 @@ import (
 
 type h2SessionKey struct{}
 type h2ServerSession struct {
+	carrier *limitedTLSConn
 	ingress int64 // Nonzero when authenticated by the outer encrypted connection.
 	binding []byte
 	mu      sync.Mutex
@@ -88,8 +89,8 @@ func (e *Engine) startH2Server(ctx context.Context, ln net.Listener, cfg *pb.TLS
 	e.h2Certificate.Store(&pair)
 	settings := &tls.Config{MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS13, NextProtos: []string{"h2", "http/1.1"}, GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return e.h2Certificate.Load(), nil }}
 	server := &http.Server{Handler: http.HandlerFunc(e.handleH2), TLSConfig: settings, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 8192,
-		BaseContext: func(net.Listener) context.Context { return ctx }, ConnContext: func(parent context.Context, _ net.Conn) context.Context {
-			return context.WithValue(parent, h2SessionKey{}, &h2ServerSession{nonces: map[string]bool{}})
+		BaseContext: func(net.Listener) context.Context { return ctx }, ConnContext: func(parent context.Context, conn net.Conn) context.Context {
+			return context.WithValue(parent, h2SessionKey{}, &h2ServerSession{carrier: h2Carrier(conn), nonces: map[string]bool{}})
 		}}
 	// SETTINGS precedes HTTP authentication by protocol design. Use the same
 	// SETTINGS fields as an ordinary Go HTTP/2 website, never private per-stream
@@ -203,6 +204,7 @@ func (e *Engine) handleH2(w http.ResponseWriter, r *http.Request) {
 		_ = http.NewResponseController(w).Flush()
 		return
 	}
+	session.carrier.registerExit(e.exitTCPBrutal)
 	dialCtx, cancelDial := context.WithTimeout(r.Context(), policy.dialTimeout)
 	network := "tcp"
 	if open.Network == "udp" {

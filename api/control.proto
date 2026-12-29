@@ -32,7 +32,14 @@ message Usage {
   int64 charged_bytes = 8;
 }
 message RuleUsage { int64 rule_id = 1; int64 traffic = 2; }
+message TCPBrutalStatus {
+ bool enabled = 1;
+ uint32 managed = 2;
+ uint32 failed = 3;
+}
 message AgentMessage {
+ TCPBrutalStatus client_tcp_brutal = 24;
+ TCPBrutalStatus exit_tcp_brutal = 25;
   repeated Usage usage = 1;
   repeated RuleUsage rule_usage = 2;
   repeated int64 request_users = 3;
@@ -283,6 +290,7 @@ message NodeConfig {
  uint64 bandwidth_down_bps = 29;
  bool brutal_enabled = 30;
  bool client_tcp_brutal_enabled = 31;
+ bool exit_tcp_brutal_enabled = 35;
  MuxConfig mux = 32;
  int64 refresh_addresses_unix = 34;
  bool proxy_nyanpass_compat = 33;

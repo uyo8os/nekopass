@@ -10,6 +10,7 @@ import (
 )
 
 type NodeBandwidth struct {
+	ExitTCPBrutalEnabled   *bool  `json:"exit_tcp_brutal_enabled,omitempty"`
 	BandwidthUpMbps        *int64 `json:"bandwidth_up_mbps,omitempty"`
 	BandwidthDownMbps      *int64 `json:"bandwidth_down_mbps,omitempty"`
 	BrutalEnabled          *bool  `json:"brutal_enabled,omitempty"`
@@ -20,9 +21,9 @@ func (v *NodeBandwidth) load(ctx context.Context, db interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }, id int64) error {
 	var up, down int64
-	var enabled, clientEnabled bool
+	var enabled, clientEnabled, exitEnabled bool
 	if id != 0 {
-		if err := db.QueryRow(ctx, "SELECT bandwidth_up_mbps,bandwidth_down_mbps,brutal_enabled,client_tcp_brutal_enabled FROM nodes WHERE id=$1", id).Scan(&up, &down, &enabled, &clientEnabled); err != nil {
+		if err := db.QueryRow(ctx, "SELECT bandwidth_up_mbps,bandwidth_down_mbps,brutal_enabled,client_tcp_brutal_enabled,exit_tcp_brutal_enabled FROM nodes WHERE id=$1", id).Scan(&up, &down, &enabled, &clientEnabled, &exitEnabled); err != nil {
 			return err
 		}
 	}
@@ -34,6 +35,9 @@ func (v *NodeBandwidth) load(ctx context.Context, db interface {
 	}
 	if v.BrutalEnabled == nil {
 		v.BrutalEnabled = &enabled
+	}
+	if v.ExitTCPBrutalEnabled == nil {
+		v.ExitTCPBrutalEnabled = &exitEnabled
 	}
 	if v.ClientTCPBrutalEnabled == nil {
 		v.ClientTCPBrutalEnabled = &clientEnabled
@@ -47,6 +51,9 @@ func (v NodeBandwidth) validate(mode string) error {
 	if *v.BrutalEnabled && brutalTransport(mode) && (*v.BandwidthUpMbps == 0 || *v.BandwidthDownMbps == 0) {
 		return errors.New("启用 Brutal 前请填写节点准确的上下行带宽")
 	}
+	if v.ExitTCPBrutalEnabled != nil && *v.ExitTCPBrutalEnabled && !brutalTransport(mode) && *v.BandwidthUpMbps == 0 {
+		return errors.New("启用出口 TCP Brutal 前请填写节点上行带宽")
+	}
 	if *v.ClientTCPBrutalEnabled && *v.BandwidthUpMbps == 0 {
 		return errors.New("启用入口tcp Brutal 前请填写节点准确的上行带宽")
 	}
@@ -56,10 +63,10 @@ func brutalTransport(mode string) bool { return tunnel.H3(mode) || tunnel.UDP(mo
 
 func appendBrutalControl(ctx context.Context, tx pgx.Tx, version int32, out *pb.ControlMessage) error {
 	type capacity struct {
-		up, down      uint64
-		enabled       bool
-		clientEnabled bool
-		version       int32
+		up, down                   uint64
+		enabled                    bool
+		clientEnabled, exitEnabled bool
+		version                    int32
 	}
 	ids := []int64{out.Node.NodeId}
 	for _, r := range out.Rules {
@@ -70,7 +77,7 @@ func appendBrutalControl(ctx context.Context, tx pgx.Tx, version int32, out *pb.
 	for _, l := range out.TunnelLinks {
 		ids = append(ids, l.IngressNodeId)
 	}
-	rows, err := tx.Query(ctx, "SELECT id,bandwidth_up_mbps*125000,bandwidth_down_mbps*125000,brutal_enabled,protocol_version,client_tcp_brutal_enabled FROM nodes WHERE id=ANY($1::bigint[])", ids)
+	rows, err := tx.Query(ctx, "SELECT id,bandwidth_up_mbps*125000,bandwidth_down_mbps*125000,brutal_enabled,protocol_version,client_tcp_brutal_enabled,exit_tcp_brutal_enabled FROM nodes WHERE id=ANY($1::bigint[])", ids)
 	if err != nil {
 		return err
 	}
@@ -78,7 +85,7 @@ func appendBrutalControl(ctx context.Context, tx pgx.Tx, version int32, out *pb.
 	for rows.Next() {
 		var id int64
 		var c capacity
-		if err = rows.Scan(&id, &c.up, &c.down, &c.enabled, &c.version, &c.clientEnabled); err != nil {
+		if err = rows.Scan(&id, &c.up, &c.down, &c.enabled, &c.version, &c.clientEnabled, &c.exitEnabled); err != nil {
 			rows.Close()
 			return err
 		}
@@ -92,6 +99,7 @@ func appendBrutalControl(ctx context.Context, tx pgx.Tx, version int32, out *pb.
 	local := nodes[out.Node.NodeId]
 	out.Node.BandwidthUpBps = local.up
 	out.Node.ClientTcpBrutalEnabled = local.clientEnabled
+	out.Node.ExitTcpBrutalEnabled = version >= pb.ExitTCPBrutalVersion && local.exitEnabled && !brutalTransport(out.Node.TunnelProtocol)
 	out.Node.BandwidthDownBps = local.down
 	out.Node.BrutalEnabled = local.enabled && brutalTransport(out.Node.TunnelProtocol)
 	for _, r := range out.Rules {

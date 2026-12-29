@@ -41,7 +41,7 @@ func (e *Engine) startH2PlainServer(ctx context.Context, ln net.Listener, cfg *p
 				conn.Close()
 				continue
 			}
-			session := &h2ServerSession{ingress: authenticatedIngress(conn), binding: binding, nonces: map[string]bool{}}
+			session := &h2ServerSession{carrier: h2Carrier(conn), ingress: authenticatedIngress(conn), binding: binding, nonces: map[string]bool{}}
 			e.wg.Add(1)
 			go func() {
 				defer e.wg.Done()

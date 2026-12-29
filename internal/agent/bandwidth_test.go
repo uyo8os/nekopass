@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -109,6 +110,10 @@ func TestNodeBandwidthSharedByTCPUDPAndTunnelExit(t *testing.T) {
 	cfg.Node.DialTimeoutSeconds = 5
 	cfg.Node.IdleTimeoutSeconds = 60
 	cfg.Node.BandwidthUpBps = 625000
+	if os.Getenv("NEKOPASS_TEST_TCP_BRUTAL") == "1" {
+		cfg.Node.ClientTcpBrutalEnabled = true
+		cfg.Node.ExitTcpBrutalEnabled = true
+	}
 	cfg.Node.BandwidthDownBps = 125000
 	cfg.Users = []*pb.UserPolicy{{Id: 1, Enabled: true, QuotaUnlimited: true}, {Id: 2, Enabled: true, QuotaUnlimited: true}}
 	cfg.Rules = []*pb.Rule{
@@ -149,6 +154,9 @@ func TestNodeBandwidthSharedByTCPUDPAndTunnelExit(t *testing.T) {
 		if _, err := io.ReadFull(c, buf); err != nil || !bytes.Equal(buf, payload) {
 			t.Fatalf("%T echo failed: %v tcp bytes=%d udp bytes=%d", c, err, engine.fixtureBytes(1), engine.fixtureBytes(2))
 		}
+	}
+	if cfg.Node.ExitTcpBrutalEnabled && (engine.exitTCPBrutal.status().Managed != 1 || engine.clientTCPBrutal.status().Managed != 1) {
+		t.Fatal("both TCP roles must be active")
 	}
 	// Three echoes, each charged once per direction. 150000 bytes at 1 Mbps.
 	elapsed := time.Since(start)

@@ -227,7 +227,7 @@ func (e *Engine) handleUDPStream(ctx context.Context, c net.Conn, reader *bufio.
 		if scheme != nil {
 			peer = &muxWriteConn{Conn: padding.NewMuxConn(peer, scheme)}
 		}
-		e.serveRawMux(ctx, peer, open.Ingress, key)
+		e.serveRawMux(ctx, peer, c, open.Ingress, key)
 		return
 	}
 	if open.Target == tunnelHealthTarget {
@@ -238,6 +238,7 @@ func (e *Engine) handleUDPStream(ctx context.Context, c net.Conn, reader *bufio.
 		_, _ = c.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-Stream-Reply: " + h2ResponseProof(key, binding, metadata) + "\r\n" + header + "\r\n"))
 		return
 	}
+	defer e.exitTCPBrutal.register(c)()
 	dialCtx, cancelDial := context.WithTimeout(ctx, policy.dialTimeout)
 	target, err := e.dialTarget(dialCtx, "udp", open.Target)
 	cancelDial()

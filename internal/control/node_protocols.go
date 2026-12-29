@@ -144,5 +144,10 @@ func (s *Server) nodeProtocols(w http.ResponseWriter, r *http.Request) {
 		s.dbError(w, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"node_id": id, "node_name": v.Name, "config": config, "ingress_nodes": choices})
+	var runtime json.RawMessage
+	if err = s.Pool.QueryRow(r.Context(), `SELECT jsonb_build_object('online',COALESCE(last_seen>now()-interval '12 seconds',false),'protocol_version',protocol_version,'client_tcp_brutal_status',client_tcp_brutal_status,'exit_tcp_brutal_status',exit_tcp_brutal_status) FROM nodes WHERE id=$1`, id).Scan(&runtime); err != nil {
+		s.dbError(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"node_id": id, "node_name": v.Name, "config": config, "runtime": runtime, "ingress_nodes": choices})
 }

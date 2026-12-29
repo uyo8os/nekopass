@@ -12,7 +12,7 @@ const server=http.createServer((req,res)=>{
  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
  const browser=await chromium.launch({headless:true,...(process.env.NEKOPASS_BROWSER?{executablePath:process.env.NEKOPASS_BROWSER}:{})});
  try{
-  const original={id:6,protocol_version:33,name:'配置测试节点',token:'fixture-key',public_address:'exit.example.test',notes:'',enabled:true,group_ids:[],listen_host:'0.0.0.0',port_min:1024,port_max:65535,max_connections:10000,dial_timeout_seconds:8,idle_timeout_seconds:300,udp_idle_timeout_seconds:60,probe_interval_seconds:5,disk_path:'/',network_interfaces:[],ingress_enabled:true,allow_direct:true,tunnel_exit_enabled:false,tunnel_protocol:'plain_tcp',tunnel_transport:'raw_tcp',tunnel_security:'none',tunnel_listen_host:'0.0.0.0',tunnel_listen_port:27443,tunnel_public_host:'exit.example.test',allowed_ingress_ids:[],tls:{server_name:'exit.example.test',fingerprint:'off',certificate_mode:'self_signed',padding_enabled:false,padding_scheme:[]},online:true,sync_error:'',applied_revision:1,config_revision:1,active_connections:0};
+  const original={id:6,protocol_version:41,exit_tcp_brutal_status:{enabled:true,managed:3,failed:1},name:'配置测试节点',token:'fixture-key',public_address:'exit.example.test',notes:'',enabled:true,group_ids:[],listen_host:'0.0.0.0',port_min:1024,port_max:65535,max_connections:10000,dial_timeout_seconds:8,idle_timeout_seconds:300,udp_idle_timeout_seconds:60,probe_interval_seconds:5,disk_path:'/',network_interfaces:[],ingress_enabled:true,allow_direct:true,tunnel_exit_enabled:false,tunnel_protocol:'plain_tcp',tunnel_transport:'raw_tcp',tunnel_security:'none',tunnel_listen_host:'0.0.0.0',tunnel_listen_port:27443,tunnel_public_host:'exit.example.test',allowed_ingress_ids:[],tls:{server_name:'exit.example.test',fingerprint:'off',certificate_mode:'self_signed',padding_enabled:false,padding_scheme:[]},online:true,sync_error:'',applied_revision:1,config_revision:1,active_connections:0};
   let saved=structuredClone(original);const writes=[],errors=[];
   const page=await browser.newPage({viewport:{width:1440,height:1050}});page.on('pageerror',e=>errors.push(e.message));
   await page.route('**/api/v1/**',async route=>{
@@ -73,7 +73,14 @@ const server=http.createServer((req,res)=>{
   assert.equal(await field(parent,'作为出口节点').getByRole('switch').getAttribute('aria-checked'),'false');
   assert.equal(await parent.getByTestId('deny-udp-ingress-creation').getByRole('checkbox').isChecked(),false);
   await parent.getByTestId('deny-udp-ingress-creation').click();
-  assert.equal(await parent.getByTestId('client-tcp-brutal-enabled').getByRole('switch').getAttribute('aria-checked'),'false');await parent.getByTestId('client-tcp-brutal-enabled').click();
+  assert.equal(await parent.getByTestId('client-tcp-brutal-enabled').getByRole('switch').getAttribute('aria-checked'),'false');
+  assert.match(await parent.innerText(),/出口\s*·\s*部分设置失败\s*·\s*托管 3\s*·\s*失败 1/);
+  const exitBrutal=parent.getByTestId('exit-tcp-brutal-enabled')
+  assert.equal(await exitBrutal.getByRole('switch').getAttribute('aria-checked'),'false')
+  await exitBrutal.click()
+  assert.equal(await parent.getByTestId('client-tcp-brutal-enabled').getByRole('switch').getAttribute('aria-checked'),'false')
+  await parent.getByTestId('client-tcp-brutal-enabled').click();
+  assert.equal(await exitBrutal.getByRole('switch').getAttribute('aria-checked'),'true')
   const limit=parent.getByTestId('forwarding-limit').locator('strong')
   assert.equal(await limit.innerText(),'不限速')
   await input(parent,'下行带宽').fill('1000');await input(parent,'下行带宽').blur()
@@ -145,7 +152,7 @@ const server=http.createServer((req,res)=>{
   await parent.waitFor({state:'hidden'});
   assert.equal(writes.length,1);assert.equal(writes[0].endpoint,'/api/v1/admin/nodes/6');
   const body=writes[0].body;assert.equal(body.name,'已编辑但未保存');assert.equal(body.ingress_enabled,false);assert.equal(body.tunnel_exit_enabled,false);assert.equal(body.tunnel_security,'tls');assert.equal(body.tunnel_transport,'h2');
-  assert.equal(body.client_tcp_brutal_enabled,true);assert.equal(body.bandwidth_up_mbps,200);assert.equal(body.bandwidth_down_mbps,1000);assert.equal(body.brutal_enabled,true);
+  assert.equal(body.exit_tcp_brutal_enabled,true);assert.equal(body.client_tcp_brutal_enabled,true);assert.equal(body.bandwidth_up_mbps,200);assert.equal(body.bandwidth_down_mbps,1000);assert.equal(body.brutal_enabled,true);
   assert.equal(body.deny_udp_ingress_creation,true);assert.equal(body.tls_inbound_only,true);
   assert.equal(body.ingress_multiplier,'0');assert.equal(body.egress_multiplier,'1.2345');
   assert.equal(body.tls.client_sni,'final.example.test');assert.equal(body.tls.path,'/custom/stream');assert.equal(body.tls.host,'stream.example.test');assert.equal(body.tls.pool_size,3);assert.equal(body.tls.public_port,32443);assert.equal(body.tls.dns_credentials.api_token,'fixture');assert.equal(body.tls.fallback_url,'https://fallback.example.test');assert.equal(body.tls.padding_enabled,true);assert.deepEqual(body.mux,{enabled:true,max_connections:3,max_streams:48,idle_timeout_seconds:60});assert.deepEqual(body.tls.padding_scheme,policy.split('\n'));

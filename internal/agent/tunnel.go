@@ -405,6 +405,7 @@ func (e *Engine) handleTunnel(ctx context.Context, upstream net.Conn) {
 		_, _ = upstream.Write([]byte{0})
 		return
 	}
+	defer e.exitTCPBrutal.register(rawUpstream)()
 	dialCtx, cancelDial := context.WithTimeout(ctx, policy.dialTimeout)
 	targetConn, err := e.dialTarget(dialCtx, "tcp", target)
 	cancelDial()

@@ -1,8 +1,12 @@
 <script setup lang="ts">
 import {computed,toRefs,watch} from 'vue'
+import TCPBrutalStatus from './TCPBrutalStatus.vue'
+import type {Node} from './api'
 import type {NodeProtocolsInput} from './node-protocol'
-const props=defineProps<{form:NodeProtocolsInput;nodes:{id:number;name:string;ingress_enabled:boolean}[];nodeID:number}>()
+const props=defineProps<{form:NodeProtocolsInput;runtime?:Partial<Node>;nodes:{id:number;name:string;ingress_enabled:boolean}[];nodeID:number}>()
 const {form:nodeForm,nodes,nodeID}=toRefs(props)
+const reported=computed(()=>props.runtime??props.nodes.find(n=>n.id===props.nodeID))
+const isTCP=computed(()=>['raw_tcp','h2'].includes(nodeForm.value.tunnel_transport))
 const forwardingLimit = computed(() => {
  const {bandwidth_up_mbps:up = 0, bandwidth_down_mbps:down = 0} = nodeForm.value
  return up && down ? Math.min(up,down) : up || down || 0
@@ -20,12 +24,13 @@ watch(()=>nodeForm.value.tunnel_transport,transport=>{if(transport==='h3'){nodeF
   </div>
   <p class="field-tip" data-testid="forwarding-limit" aria-live="polite">转发总上限 <strong>{{forwardingLimit ? forwardingLimit + ' Mbps' : '不限速'}}</strong>。本机节点的所有规则和连接共享，上传与下载合计。规则和套餐限速同时生效。</p>
   <p class="field-tip">每转发 1 MB，节点都要接收和发送各 1 MB。总上限取上下行中较小的非零值，0 表示该方向不限速。</p>
-  <p class="field-tip">启用隧道 Brutal 时，入口和出口都需填写实际上下行带宽。入口 TCP Brutal 需填写上行带宽。填得过高可能导致丢包和延迟。</p>
+  <p class="field-tip">启用隧道 Brutal 时，入口和出口都需填写实际上下行带宽。入口和出口 TCP Brutal 共享本节点上行带宽。填得过高可能导致丢包和延迟。</p>
   <div class="form-section-title">入口配置</div>
   <el-form-item label="允许作为入口"><el-switch v-model="nodeForm.ingress_enabled"/></el-form-item>
   <el-form-item label="入口tcp Brutal">
    <el-switch v-model="nodeForm.client_tcp_brutal_enabled" data-testid="client-tcp-brutal-enabled"/>
    <span class="field-tip switch-hint">仅在你入口安装了tcp brutal的时候再打开，并且请确保上方带宽设置正确</span>
+   <TCPBrutalStatus :node="reported"/>
   </el-form-item>
   <el-form-item label="UDP 入站规则">
    <el-checkbox v-model="nodeForm.deny_udp_ingress_creation" data-testid="deny-udp-ingress-creation">禁止用户在此节点创建 UDP 入站规则</el-checkbox>
@@ -41,6 +46,11 @@ watch(()=>nodeForm.value.tunnel_transport,transport=>{if(transport==='h3'){nodeF
   <el-form-item label="作为出口节点">
    <el-switch v-model="nodeForm.tunnel_exit_enabled"/>
    <span class="field-tip switch-hint">关闭时仍可编辑并保存配置，启用出口后生效。</span>
+  </el-form-item>
+  <el-form-item label="出口 TCP Brutal">
+   <el-switch v-model="nodeForm.exit_tcp_brutal_enabled" :disabled="!isTCP && !nodeForm.exit_tcp_brutal_enabled" data-testid="exit-tcp-brutal-enabled"/>
+   <span class="field-tip switch-hint">{{isTCP?'仅加速出口发往入口的 TCP 隧道。需在出口安装 TCP Brutal v2，使用上方节点上行带宽。':'当前传输不使用 TCP，已保存的开关暂不生效。'}}</span>
+   <TCPBrutalStatus :node="reported" exit/>
   </el-form-item>
   <el-form-item label="出口流量倍率"><el-input v-model="nodeForm.egress_multiplier" type="number" min="0" max="1000" step="0.0001" data-testid="egress-multiplier"><template #append>倍</template></el-input><span class="field-tip">消耗额度 = 实际流量 ×（入口倍率 + 所选出口倍率）。直转只计算入口倍率，合计 0 倍不消耗额度。</span></el-form-item>
   <div class="form-grid">

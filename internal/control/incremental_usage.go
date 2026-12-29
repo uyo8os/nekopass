@@ -39,8 +39,8 @@ func recordAgentHeartbeat(ctx context.Context, db reportDB, node int64, report *
 		}
 	}
 	if _, err = tx.Exec(ctx, `UPDATE nodes SET instance_id='',last_seen=now(),first_connected_at=COALESCE(first_connected_at,now()),
- applied_revision=$2,sync_error=$3,active_connections=$4,protocol_version=$5,acme_ack=$6 WHERE id=$1`,
-		node, report.AppliedRevision, truncate(report.Error, 4000), report.ActiveConnections, report.ProtocolVersion, report.AcmeAck); err != nil {
+ applied_revision=$2,sync_error=$3,active_connections=$4,protocol_version=$5,acme_ack=$6,client_tcp_brutal_status=$7,exit_tcp_brutal_status=$8 WHERE id=$1`,
+		node, report.AppliedRevision, truncate(report.Error, 4000), report.ActiveConnections, report.ProtocolVersion, report.AcmeAck, report.ClientTcpBrutal, report.ExitTcpBrutal); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)

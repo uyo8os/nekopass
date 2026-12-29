@@ -3,6 +3,8 @@ package agent
 import (
 	"errors"
 	pb "github.com/nekopass/nekopass/internal/protocol"
+	"github.com/nekopass/nekopass/internal/tunnel"
+	"github.com/nekopass/nekopass/internal/tunnelcrypto"
 	"net"
 	"sync"
 )
@@ -20,25 +22,43 @@ type clientTCPKernel interface {
 type clientTCPEntry struct {
 	original clientTCPOriginal
 	applied  bool
+	failed   bool
 }
 
-// Holds only live user-facing TCP sockets. No module discovery, installation,
-// status reporting, or background retries are performed.
+// One registry per direction, both using the same node upload group.
 type clientTCPBrutal struct {
-	mu          sync.Mutex
-	kernel      clientTCPKernel
-	entries     map[*net.TCPConn]*clientTCPEntry
-	enabled     bool
-	rate, group uint64
+	mu              sync.Mutex
+	kernel          clientTCPKernel
+	entries         map[*net.TCPConn]*clientTCPEntry
+	enabled         bool
+	managed, failed uint32
+	rate, group     uint64
 }
 
 func newClientTCPBrutal() *clientTCPBrutal {
 	return &clientTCPBrutal{kernel: systemClientTCPKernel{}, entries: map[*net.TCPConn]*clientTCPEntry{}}
 }
 func (m *clientTCPBrutal) update(node *pb.NodeConfig) {
+	m.configure(node, node.GetEnabled() && node.GetClientTcpBrutalEnabled())
+}
+func (m *clientTCPBrutal) updateExit(node *pb.NodeConfig) {
+	mode := node.GetTunnelProtocol()
+	m.configure(node, node.GetEnabled() && node.GetTunnelExitEnabled() && node.GetExitTcpBrutalEnabled() && (tunnel.Raw(mode) || tunnel.H2(mode)))
+}
+func (m *clientTCPBrutal) status() *pb.TCPBrutalStatus {
+	if m == nil {
+		return nil
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	enabled := node.GetEnabled() && node.GetClientTcpBrutalEnabled()
+	return &pb.TCPBrutalStatus{Enabled: m.enabled, Managed: m.managed, Failed: m.failed}
+}
+func (m *clientTCPBrutal) configure(node *pb.NodeConfig, enabled bool) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	rate := node.GetBandwidthUpBps()
 	group := uint64(node.GetNodeId()) ^ uint64(0x4e656b6f50617373)
 	if group == 0 {
@@ -53,23 +73,31 @@ func (m *clientTCPBrutal) update(node *pb.NodeConfig) {
 	}
 }
 func (m *clientTCPBrutal) configureLocked(conn *net.TCPConn, entry *clientTCPEntry) {
+	if entry.failed {
+		m.failed--
+		entry.failed = false
+	}
 	if !m.enabled {
 		if entry.applied {
 			if err := m.kernel.Restore(conn, entry.original); err != nil {
 				conn.Close()
 			}
+			m.managed--
 			entry.applied = false
 		}
 		return
 	}
 	original, err := m.kernel.Apply(conn, m.rate, m.group)
 	if err != nil {
+		entry.failed = true
+		m.failed++
 		if errors.Is(err, errClientTCPRestore) {
 			conn.Close()
 		}
 		return
 	}
 	if !entry.applied {
+		m.managed++
 		entry.original = original
 		entry.applied = true
 	}
@@ -79,6 +107,12 @@ func clientTCPSocket(conn net.Conn) *net.TCPConn {
 		switch c := conn.(type) {
 		case *net.TCPConn:
 			return c
+		case *limitedTLSConn:
+			conn = c.Conn
+		case *probeCaptureConn:
+			conn = c.Conn
+		case *tunnelcrypto.Conn:
+			conn = c.Conn
 		case *bufferedConn:
 			conn = c.Conn
 		case interface{ NetConn() net.Conn }:
@@ -91,7 +125,7 @@ func clientTCPSocket(conn net.Conn) *net.TCPConn {
 }
 func (m *clientTCPBrutal) register(conn net.Conn) func() {
 	tcp := clientTCPSocket(conn)
-	if tcp == nil {
+	if tcp == nil || m == nil {
 		return func() {}
 	}
 	m.mu.Lock()
@@ -109,6 +143,12 @@ func (m *clientTCPBrutal) register(conn net.Conn) func() {
 			m.mu.Lock()
 			defer m.mu.Unlock()
 			if m.entries[tcp] == entry {
+				if entry.applied {
+					m.managed--
+				}
+				if entry.failed {
+					m.failed--
+				}
 				delete(m.entries, tcp)
 			}
 		})

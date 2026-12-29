@@ -49,6 +49,9 @@ func (e *Engine) sameBrutal(old *pb.NodeConfig, c *pb.ControlMessage) bool {
 }
 
 func validateBrutalControl(c *pb.ControlMessage) error {
+	if c.Node.GetExitTcpBrutalEnabled() && (c.Node.BandwidthUpBps == 0 || c.Node.BandwidthUpBps > 125000000000) {
+		return errors.New("出口 TCP Brutal 上行带宽无效")
+	}
 	if c.Node.GetClientTcpBrutalEnabled() && (c.Node.BandwidthUpBps == 0 || c.Node.BandwidthUpBps > 125000000000) {
 		return errors.New("入口tcp Brutal 上行带宽无效")
 	}

@@ -43,6 +43,7 @@ type Engine struct {
 	diagnosticRunning  atomic.Bool
 
 	clientTCPBrutal    *clientTCPBrutal
+	exitTCPBrutal      *clientTCPBrutal
 	brutalBudget       *brutal.Budget
 	bandwidth          forwardLimit
 	mu                 sync.Mutex
@@ -99,6 +100,7 @@ func NewEngine(maxConnections int64) *Engine {
 	e := &Engine{users: make(map[int64]*Account), listeners: make(map[int64]*listener)}
 	e.h2 = newH2Transport()
 	e.clientTCPBrutal = newClientTCPBrutal()
+	e.exitTCPBrutal = newClientTCPBrutal()
 	e.brutalBudget = brutal.NewBudget(0)
 	e.h2.h3.brutalBudget = e.brutalBudget
 	e.h2.randomUDP.brutalBudget = e.brutalBudget
@@ -149,6 +151,7 @@ func (e *Engine) applyForwarding(c *pb.ControlMessage) error {
 		if e.clientTCPBrutal != nil {
 			e.clientTCPBrutal.update(c.Node)
 		}
+		e.exitTCPBrutal.updateExit(c.Node)
 		e.brutalBudget.SetRate(c.Node.BandwidthUpBps)
 		e.maxConnections.Store(c.Node.MaxConnections)
 		e.configureIPRecovery(c.Node.IpRecovery)
@@ -501,6 +504,8 @@ func (e *Engine) Report() (*pb.AgentMessage, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	r := &pb.AgentMessage{ProtocolVersion: pb.CurrentVersion, AgentVersion: release.Version, UpdateSupported: e.updateDirectory != "", UpdateStatus: e.readUpdateStatus(), AcmeAck: e.acmeAck.Load(), Probe: e.probe.Load(), AppliedRevision: e.revision, Error: e.syncError, ActiveConnections: e.connections.Load(), DdnsStatus: e.ddnsStatus.Load(), PublicIp: e.publicIP.Load(), IpRecoveryStatus: e.ipRecoveryStatus.Load()}
+	r.ClientTcpBrutal = e.clientTCPBrutal.status()
+	r.ExitTcpBrutal = e.exitTCPBrutal.status()
 	for _, t := range e.ddnsTasks {
 		if t.status != nil {
 			r.DdnsReports = append(r.DdnsReports, t.status)
