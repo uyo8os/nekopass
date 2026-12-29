@@ -101,7 +101,9 @@ func TestRuleTrafficUpgradeAndDiskReclamation(t *testing.T) {
 		}
 	}
 	// Restore the schema-47 tables in this isolated schema and seed both histories.
-	exec(`DROP TRIGGER init_ingress_pause ON node_group_members;
+	exec(`DROP TRIGGER exit_tcp_brutal_changed ON nodes;
+ ALTER TABLE nodes DROP COLUMN exit_tcp_brutal_enabled, DROP COLUMN client_tcp_brutal_status, DROP COLUMN exit_tcp_brutal_status;
+ DROP TRIGGER init_ingress_pause ON node_group_members;
  DROP TRIGGER reset_ingress_pause ON node_groups;
  DROP FUNCTION reset_ingress_pause();
  DROP TABLE ingress_pause_samples,ingress_pause_state;
